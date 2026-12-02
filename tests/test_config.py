@@ -157,7 +157,25 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(len(plan.jobs), 42)
         self.assertEqual(plan.slides, ())
         self.assertIn("ambiguous figure 't_rmse'", plan.slide_error)
-        raw["slides"][0]["row1"] = ["T_rmse_f000"]
+        self.assertIn("cannot generate", plan.slide_error)
+        self.assertIn("not unique", plan.slide_error)
+        raw["slides"] = [
+            {"plot group": "ua_profile", "title": "First Bad", "number of rows": 1, "row1": ["T_rmse"]},
+            {"plot group": "ua_profile", "title": "Second Bad", "number of rows": 1, "row1": ["Wind_rmse"]},
+        ]
+        multi = build_plan(raw)
+        self.assertEqual(multi.slides, ())
+        self.assertIn("slide 1 ('First Bad')", multi.slide_error)
+        self.assertIn("slide 2 ('Second Bad')", multi.slide_error)
+        raw["slides"] = [
+            {"plot group": "missing_group", "title": "Broken", "number of rows": 1, "row1": ["x"]},
+            {"plot group": "ua_profile", "title": "Valid", "number of rows": 1, "row1": ["T_rmse_f000"]},
+        ]
+        partial = build_plan(raw)
+        self.assertEqual(len(partial.slides), 1)
+        self.assertEqual(partial.slides[0].title, "Valid")
+        self.assertIn("slide 1 ('Broken')", partial.slide_error)
+        raw["slides"] = [{"plot group": "ua_profile", "number of rows": 1, "row1": ["T_rmse_f000"]}]
         self.assertEqual(build_plan(raw).slides[0].rows,
                          (("ua_profile/ua_profile_T_rmse_f000.png",),))
         raw["slides"][0]["row1"] = ["ua_profile_T_rmse_f001.png"]

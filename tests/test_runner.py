@@ -2792,6 +2792,24 @@ class SlideTests(unittest.TestCase):
         self.assertIn("Saved 3 MATS figures", messages.getvalue())
         self.assertIn("Slide generation disabled", messages.getvalue())
 
+    def test_slide_error_is_reported_when_pygraf_slides_enabled(self):
+        from automats.config import PygrafGraphicsConfig
+
+        pygraf_plan = replace(
+            self.plan,
+            slides=(),
+            slide_error="slide 1 ('Bad Slide').row1: cannot generate, ambiguous figure 'f001' in 'radar_tseries' (resolves to a.png, b.png; not unique)",
+            pygraf_graphics=PygrafGraphicsConfig(enable=True, recipe="missing_pygraf.yaml"),
+        )
+        messages = StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir, \
+            patch("automats.cli.load_plan", return_value=pygraf_plan), \
+            patch("automats.cli.run_plan", return_value=0), \
+            redirect_stdout(messages), redirect_stderr(messages):
+            self.assertEqual(main(["recipe.yaml", "--output-dir", tmpdir, "--slides-only"]), 0)
+        self.assertIn("MATS slides skipped", messages.getvalue())
+        self.assertIn("cannot generate, ambiguous figure 'f001'", messages.getvalue())
+
     def test_slide_save_errors_do_not_fail_a_successful_plot_run(self):
         for error in (SlideError("missing PNG"), OSError("disk full")):
             messages = StringIO()

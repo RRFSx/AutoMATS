@@ -433,148 +433,170 @@ def _format_slide_caption(caption: str, job: PlotJob) -> str:
     return caption
 
 
-def _slides(raw: Any, jobs: tuple[PlotJob, ...]) -> tuple[SlideSpec, ...]:
+def _parse_slide(index: int, item: Any, jobs: tuple[PlotJob, ...]) -> SlideSpec:
+    context = f"slide {index}"
+    item = _mapping(item, context)
+    slide_label = context
+    raw_title = item.get("title")
+    raw_group = item.get("plot group")
+    if isinstance(raw_title, str) and raw_title.strip():
+        slide_label = f"{context} ({raw_title.strip()!r})"
+    elif isinstance(raw_group, str) and raw_group.strip():
+        slide_label = f"{context} ({raw_group.strip()!r})"
+
+    group = _text(item.get("plot group"), f"{slide_label}.plot group")
+    norm_group = lambda g: g.casefold().replace("roab", "raob")
+    candidates = [job for job in jobs if norm_group(job.name) == norm_group(group)]
+    if not candidates:
+        raise ConfigError(f"{slide_label}: cannot generate, unknown plot group {group!r}")
+    count = item.get("number of rows")
+    if type(count) is not int or count < 1:
+        raise ConfigError(f"{slide_label}.number of rows must be a positive integer")
+    row_keys = {f"row{number}" for number in range(1, count + 1)}
+    unknown = set(item) - {"plot group", "number of rows", "title"} - row_keys
+    if unknown:
+        raise ConfigError(f"{slide_label}: unknown options {sorted(unknown)}; use number of rows")
+    title = _text(item.get("title", candidates[0].name), f"{slide_label}.title")
+
+    # Disambiguate candidates using the slide title when multiple variables exist in the group
+    title_words = set(re.findall(r"[a-z0-9]+", title.casefold()))
+    matching_var = [
+        job for job in candidates
+        if job.variable_tag.casefold() in title_words
+        or (job.variable and re.sub(r"[^a-z0-9]+", "", job.variable.casefold()) in title_words)
+    ]
+    slide_candidates = matching_var if matching_var and len(matching_var) < len(candidates) else candidates
+
+    rows = []
+    slide_parts = []
+    slide_jobs = []
+    for number in range(1, count + 1):
+        references = item.get(f"row{number}")
+        if not isinstance(references, list) or not references:
+            raise ConfigError(f"{slide_label}.row{number} must be a nonempty list")
+        resolved = []
+        row_parts = []
+        row_jobs = []
+        for reference in references:
+            original = _text(reference, f"{slide_label}.row{number} figure")
+            reference = original.casefold().replace("threhold", "threshold")
+            exact = []
+            exact_diff_stripped = []
+            partial = []
+            token_match = []
+            for job in slide_candidates:
+                path = Path(job.relative_path)
+                short = path.stem[len(job.name) + 1:]
+                statistic = re.sub(r"[^A-Za-z0-9_+-]+", "_", job.statistic or "default").strip("_")
+                var_prefix = job.variable_tag + "_"
+                stem_without_var = short[len(var_prefix):] if short.casefold().startswith(var_prefix.casefold()) else short
+                names = {path.name.casefold(), path.stem.casefold(), short.casefold(),
+                         stem_without_var.casefold(),
+                         path.relative_to(job.name).as_posix().casefold(),
+                         job.variable_tag.casefold(), f"{job.variable_tag}_{statistic}".casefold()}
+                stat_prefix = statistic + "_"
+                if stem_without_var.casefold().startswith(stat_prefix.casefold()):
+                    names.add(stem_without_var[len(stat_prefix):].casefold())
+                if "+" in statistic:
+                    for single_stat in statistic.split("+"):
+                        single_stat = single_stat.strip()
+                        if single_stat:
+                            names.add(short.casefold().replace(statistic.casefold(), single_stat))
+                            names.add(stem_without_var.casefold().replace(statistic.casefold(), single_stat))
+                            s_prefix = single_stat + "_"
+                            if stem_without_var.casefold().startswith(s_prefix.casefold()):
+                                names.add(stem_without_var[len(s_prefix):].casefold())
+
+                diff_free_names = {n.replace("+diff", "") for n in names}
+                if reference in names:
+                    exact.append(job)
+                elif reference in diff_free_names:
+                    exact_diff_stripped.append(job)
+                elif any(reference in name for name in names | diff_free_names):
+                    partial.append(job)
+                else:
+                    ref_tokens = set(re.findall(r"[a-z0-9]+", reference))
+                    stem_tokens = set(re.findall(r"[a-z0-9]+", short.casefold()))
+                    if ref_tokens and ref_tokens.issubset(stem_tokens):
+                        token_match.append(job)
+
+            matches = exact or exact_diff_stripped or partial or token_match
+            if len(matches) != 1:
+                choices = ", ".join(job.relative_path for job in matches or slide_candidates)
+                if matches:
+                    raise ConfigError(
+                        f"{slide_label}.row{number}: cannot generate, ambiguous figure {reference!r} "
+                        f"in {group!r} (resolves to {choices}; not unique)"
+                    )
+                raise ConfigError(
+                    f"{slide_label}.row{number}: cannot generate, unknown figure {reference!r} "
+                    f"in {group!r}; available figures: {choices}"
+                )
+            resolved.append(matches[0].relative_path)
+            caption = Path(original).stem
+            prefix = matches[0].name + "_"
+            if caption.casefold().startswith(prefix.casefold()):
+                caption = caption[len(prefix):]
+            row_parts.append(caption.split("_"))
+            row_jobs.append(matches[0])
+        rows.append(tuple(resolved))
+        slide_parts.append(row_parts)
+        slide_jobs.append(row_jobs)
+
+    all_parts = [p for row in slide_parts for p in row]
+    use_second_section = (
+        len(all_parts) > 1
+        and all(len(p) >= 2 for p in all_parts)
+        and (
+            len({p[0].casefold() for p in all_parts}) == 1
+            or (
+                all(len({p[0].casefold() for p in parts_row}) == 1 for parts_row in slide_parts)
+                and len({p[1].casefold() for p in all_parts}) > 1
+            )
+            or (
+                any(p[0].casefold().startswith("f") and p[0][1:].isdigit() for p in all_parts)
+                and any(re.match(r"^(allz|\d+z)$", p[1].casefold()) for p in all_parts)
+            )
+        )
+    )
+    is_profile = (
+        any(getattr(j, "plot_type", None) == "profile" for j in slide_candidates)
+        or "profile" in group.casefold()
+        or "profile" in title.casefold()
+    )
+    row_captions = []
+    for parts_row, jobs_row in zip(slide_parts, slide_jobs):
+        row_utc = [dict(j.parameters).get("Valid UTC Hour") for j in jobs_row]
+        has_varying_utc = (
+            is_profile
+            and all(u is not None for u in row_utc)
+            and len({str(u).casefold() for u in row_utc}) > 1
+        )
+        col_caps = []
+        for p, job in zip(parts_row, jobs_row):
+            if has_varying_utc:
+                utc_val = str(dict(job.parameters).get("Valid UTC Hour"))
+                cap = utc_val
+            else:
+                chosen = p[1] if use_second_section else p[0]
+                cap = _format_slide_caption(chosen, job)
+            col_caps.append(cap)
+        row_captions.append(tuple(col_caps))
+    captions = tuple(row_captions)
+    return SlideSpec(candidates[0].name, title, tuple(rows), captions)
+
+
+def _slides(raw: Any, jobs: tuple[PlotJob, ...]) -> tuple[tuple[SlideSpec, ...], str | None]:
     if not isinstance(raw, list):
         raise ConfigError("slides must be a list")
     slides = []
+    errors = []
     for index, item in enumerate(raw, 1):
-        context = f"slide {index}"
-        item = _mapping(item, context)
-        group = _text(item.get("plot group"), f"{context}.plot group")
-        norm_group = lambda g: g.casefold().replace("roab", "raob")
-        candidates = [job for job in jobs if norm_group(job.name) == norm_group(group)]
-        if not candidates:
-            raise ConfigError(f"{context}: unknown plot group {group!r}")
-        count = item.get("number of rows")
-        if type(count) is not int or count < 1:
-            raise ConfigError(f"{context}.number of rows must be a positive integer")
-        row_keys = {f"row{number}" for number in range(1, count + 1)}
-        unknown = set(item) - {"plot group", "number of rows", "title"} - row_keys
-        if unknown:
-            raise ConfigError(f"{context}: unknown options {sorted(unknown)}; use number of rows")
-        title = _text(item.get("title", candidates[0].name), f"{context}.title")
-
-        # Disambiguate candidates using the slide title when multiple variables exist in the group
-        title_words = set(re.findall(r"[a-z0-9]+", title.casefold()))
-        matching_var = [
-            job for job in candidates
-            if job.variable_tag.casefold() in title_words
-            or (job.variable and re.sub(r"[^a-z0-9]+", "", job.variable.casefold()) in title_words)
-        ]
-        slide_candidates = matching_var if matching_var and len(matching_var) < len(candidates) else candidates
-
-        rows = []
-        slide_parts = []
-        slide_jobs = []
-        for number in range(1, count + 1):
-            references = item.get(f"row{number}")
-            if not isinstance(references, list) or not references:
-                raise ConfigError(f"{context}.row{number} must be a nonempty list")
-            resolved = []
-            row_parts = []
-            row_jobs = []
-            for reference in references:
-                original = _text(reference, f"{context}.row{number} figure")
-                reference = original.casefold().replace("threhold", "threshold")
-                exact = []
-                exact_diff_stripped = []
-                partial = []
-                token_match = []
-                for job in slide_candidates:
-                    path = Path(job.relative_path)
-                    short = path.stem[len(job.name) + 1:]
-                    statistic = re.sub(r"[^A-Za-z0-9_+-]+", "_", job.statistic or "default").strip("_")
-                    var_prefix = job.variable_tag + "_"
-                    stem_without_var = short[len(var_prefix):] if short.casefold().startswith(var_prefix.casefold()) else short
-                    names = {path.name.casefold(), path.stem.casefold(), short.casefold(),
-                             stem_without_var.casefold(),
-                             path.relative_to(job.name).as_posix().casefold(),
-                             job.variable_tag.casefold(), f"{job.variable_tag}_{statistic}".casefold()}
-                    stat_prefix = statistic + "_"
-                    if stem_without_var.casefold().startswith(stat_prefix.casefold()):
-                        names.add(stem_without_var[len(stat_prefix):].casefold())
-                    if "+" in statistic:
-                        for single_stat in statistic.split("+"):
-                            single_stat = single_stat.strip()
-                            if single_stat:
-                                names.add(short.casefold().replace(statistic.casefold(), single_stat))
-                                names.add(stem_without_var.casefold().replace(statistic.casefold(), single_stat))
-                                s_prefix = single_stat + "_"
-                                if stem_without_var.casefold().startswith(s_prefix.casefold()):
-                                    names.add(stem_without_var[len(s_prefix):].casefold())
-
-                    diff_free_names = {n.replace("+diff", "") for n in names}
-                    if reference in names:
-                        exact.append(job)
-                    elif reference in diff_free_names:
-                        exact_diff_stripped.append(job)
-                    elif any(reference in name for name in names | diff_free_names):
-                        partial.append(job)
-                    else:
-                        ref_tokens = set(re.findall(r"[a-z0-9]+", reference))
-                        stem_tokens = set(re.findall(r"[a-z0-9]+", short.casefold()))
-                        if ref_tokens and ref_tokens.issubset(stem_tokens):
-                            token_match.append(job)
-
-                matches = exact or exact_diff_stripped or partial or token_match
-                if len(matches) != 1:
-                    detail = "ambiguous" if matches else "unknown"
-                    choices = ", ".join(job.relative_path for job in matches or slide_candidates)
-                    raise ConfigError(f"{context}.row{number}: {detail} figure {reference!r} "
-                                      f"in {group!r}; use a unique reference. Figures: {choices}")
-                resolved.append(matches[0].relative_path)
-                caption = Path(original).stem
-                prefix = matches[0].name + "_"
-                if caption.casefold().startswith(prefix.casefold()):
-                    caption = caption[len(prefix):]
-                row_parts.append(caption.split("_"))
-                row_jobs.append(matches[0])
-            rows.append(tuple(resolved))
-            slide_parts.append(row_parts)
-            slide_jobs.append(row_jobs)
-
-        all_parts = [p for row in slide_parts for p in row]
-        use_second_section = (
-            len(all_parts) > 1
-            and all(len(p) >= 2 for p in all_parts)
-            and (
-                len({p[0].casefold() for p in all_parts}) == 1
-                or (
-                    all(len({p[0].casefold() for p in parts_row}) == 1 for parts_row in slide_parts)
-                    and len({p[1].casefold() for p in all_parts}) > 1
-                )
-                or (
-                    any(p[0].casefold().startswith("f") and p[0][1:].isdigit() for p in all_parts)
-                    and any(re.match(r"^(allz|\d+z)$", p[1].casefold()) for p in all_parts)
-                )
-            )
-        )
-        is_profile = (
-            any(getattr(j, "plot_type", None) == "profile" for j in slide_candidates)
-            or "profile" in group.casefold()
-            or "profile" in title.casefold()
-        )
-        row_captions = []
-        for parts_row, jobs_row in zip(slide_parts, slide_jobs):
-            row_utc = [dict(j.parameters).get("Valid UTC Hour") for j in jobs_row]
-            has_varying_utc = (
-                is_profile
-                and all(u is not None for u in row_utc)
-                and len({str(u).casefold() for u in row_utc}) > 1
-            )
-            col_caps = []
-            for p, job in zip(parts_row, jobs_row):
-                if has_varying_utc:
-                    utc_val = str(dict(job.parameters).get("Valid UTC Hour"))
-                    cap = utc_val
-                else:
-                    chosen = p[1] if use_second_section else p[0]
-                    cap = _format_slide_caption(chosen, job)
-                col_caps.append(cap)
-            row_captions.append(tuple(col_caps))
-        captions = tuple(row_captions)
-        slides.append(SlideSpec(candidates[0].name, title, tuple(rows), captions))
-    return tuple(slides)
+        try:
+            slides.append(_parse_slide(index, item, jobs))
+        except ConfigError as error:
+            errors.append(str(error))
+    return tuple(slides), ("\n".join(errors) if errors else None)
 
 
 def build_plan(raw: Any, recipe_path: Path | None = None) -> Plan:
@@ -815,7 +837,7 @@ def build_plan(raw: Any, recipe_path: Path | None = None) -> Plan:
     planned_jobs = tuple(jobs)
     slide_error = None
     try:
-        slides = _slides(raw.get("slides", []), planned_jobs)
+        slides, slide_error = _slides(raw.get("slides", []), planned_jobs)
     except ConfigError as error:
         slides = ()
         slide_error = str(error)

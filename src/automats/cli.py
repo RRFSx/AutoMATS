@@ -141,7 +141,8 @@ def main(argv=None, *, pre_slides_warnings: Iterable[str] | None = None) -> int:
                 print(f"pygraf slides enabled ({plan.pygraf_graphics.recipe}): {args.output_dir / 'slides.pptx'}")
             sys.stdout.flush()
             if plan.slide_error is not None:
-                print(f"Warning: Slide generation disabled: {plan.slide_error}", file=sys.stderr, flush=True)
+                label = "Some slides skipped" if plan.slides else "Slide generation disabled"
+                print(f"Warning: {label}: {plan.slide_error}", file=sys.stderr, flush=True)
             for warning in extra_warnings:
                 print(warning, file=sys.stderr, flush=True)
             return 0
@@ -213,6 +214,10 @@ def main(argv=None, *, pre_slides_warnings: Iterable[str] | None = None) -> int:
                 file=sys.stderr,
                 flush=True,
             )
+        if deck is not None and plan.slide_error is not None:
+            print("Warning: MATS slide generation skipped due to recipe error(s):", file=sys.stderr, flush=True)
+            for line in plan.slide_error.splitlines():
+                print(f"  - {line}", file=sys.stderr, flush=True)
         for warning in extra_warnings:
             print(warning, file=sys.stderr, flush=True)
         if deck is not None:

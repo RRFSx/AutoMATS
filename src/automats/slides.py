@@ -1340,8 +1340,15 @@ def build_slides(
     has_mats_slides = bool(plan.slides)
     has_graphics_slides = bool(plan.pygraf_graphics and plan.pygraf_graphics.enable)
 
-    if plan.slide_error is not None and not has_graphics_slides:
-        raise SlideError(plan.slide_error)
+    if plan.slide_error is not None:
+        if not has_mats_slides and not has_graphics_slides:
+            raise SlideError(plan.slide_error)
+        for line in plan.slide_error.splitlines():
+            msg = f"Warning: MATS slides skipped: {line}"
+            if log is not None:
+                log(msg)
+            else:
+                print(msg, file=sys.stderr, flush=True)
     if not has_mats_slides and not has_graphics_slides:
         raise SlideError("No slides configured; add a slides or pygraf slides section to the recipe")
     try:

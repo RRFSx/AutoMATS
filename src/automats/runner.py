@@ -10,6 +10,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import subprocess
+import sys
+import threading
 import time
 
 from automats.config import Plan, PlotJob, Settings, STATISTICS, copy_used_recipes
@@ -24,6 +28,47 @@ DEFAULT_USER_AGENT = (
 )
 CHROMIUM_ARGS = ["--disable-blink-features=AutomationControlled"]
 CHROMIUM_IGNORE_DEFAULT_ARGS = ["--enable-automation"]
+# A dedicated Chrome process is left running between runs so the CAC sign-in can be reused.
+CHROME_DEBUG_PORT = 9333
+CHROME_PATHS = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+
+
+def connect_persistent_chrome(manager, start_url: str):
+    """Connect to the running AutoMATS Chrome, starting it if needed. Returns (browser, reused)."""
+    endpoint = f"http://127.0.0.1:{CHROME_DEBUG_PORT}"
+    try:
+        return manager.chromium.connect_over_cdp(endpoint, timeout=5000), True
+    except Exception:
+        pass
+    chrome = (next((path for path in CHROME_PATHS if Path(path).exists()), None)
+              or shutil.which("google-chrome") or shutil.which("google-chrome-stable"))
+    if chrome is None:
+        raise RunError("Google Chrome was not found")
+    profile = Path.home() / ".cache" / "automats" / "chrome-profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [chrome, f"--remote-debugging-port={CHROME_DEBUG_PORT}", f"--user-data-dir={profile}",
+         "--no-first-run", "--no-default-browser-check", *CHROMIUM_ARGS, start_url],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return manager.chromium.connect_over_cdp(endpoint, timeout=5000), False
+        except Exception as error:
+            if time.monotonic() > deadline:
+                raise RunError(f"Could not connect to Chrome at {endpoint}: {error}") from error
+            time.sleep(0.5)
+
+
+def set_window_state(page, state: str) -> None:
+    session = page.context.new_cdp_session(page)
+    try:
+        window = session.send("Browser.getWindowForTarget")
+        session.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": {"windowState": state}})
+    finally:
+        session.detach()
 
 
 def is_png(image: bytes) -> bool:
@@ -311,7 +356,7 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                 pass
 
     report("Initializing browser automation")
-    from automats.browser import FatalRunError as BrowserFatalRunError, Throttled, UpperAirBrowser, annotate_image
+    from automats.browser import FatalRunError as BrowserFatalRunError, Throttled, UpperAirBrowser, annotate_image, discover_applications
 
     try:
         from playwright.sync_api import sync_playwright
@@ -348,22 +393,73 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
         report("Starting browser automation", completed=0, total=len(jobs))
         with sync_playwright() as manager:
             local_only = metadata_only
-            run_headless = (headless or local_only) and not show_browser
-            report("Launching Chrome")
-            browser = manager.chromium.launch(
-                channel="chrome",
-                headless=run_headless,
-                args=CHROMIUM_ARGS,
-                ignore_default_args=CHROMIUM_IGNORE_DEFAULT_ARGS,
-            )
-            try:
-                context = browser.new_context(
-                    viewport={"width": 1600, "height": 1400},
-                    user_agent=DEFAULT_USER_AGENT,
+            # Chrome starts visible so the user can sign in with a CAC; it is minimized after sign-in.
+            run_headless = local_only
+            if local_only:
+                report("Launching Chrome")
+                browser = manager.chromium.launch(
+                    channel="chrome",
+                    headless=run_headless,
+                    args=CHROMIUM_ARGS,
+                    ignore_default_args=CHROMIUM_IGNORE_DEFAULT_ARGS,
                 )
+            else:
+                report("Connecting to the AutoMATS Chrome session")
+                browser, reused = connect_persistent_chrome(manager, plan.settings.base_url.rstrip("/") + "/")
+                log("Reusing the running AutoMATS Chrome session" if reused else "Started a new AutoMATS Chrome session")
+            try:
+                if local_only:
+                    context = browser.new_context(
+                        viewport={"width": 1600, "height": 1400},
+                        user_agent=DEFAULT_USER_AGENT,
+                    )
+                else:
+                    context = browser.contexts[0]
                 client = UpperAirBrowser(context, plan.settings.base_url,
                                          minimize=not (run_headless or show_browser),
                                          control_waiting_seconds=plan.settings.control_waiting_seconds)
+                if not local_only:
+                    report("Checking for an existing MATS sign-in")
+                    pages = [page for page in context.pages if not page.is_closed()]
+                    client.page = pages[0] if pages else context.new_page()
+                    client.page.set_viewport_size({"width": 1600, "height": 1400})
+                    client.page.on("response", client._response)
+
+                    def signed_in() -> bool:
+                        try:
+                            links = client.page.locator("a[href]").evaluate_all(
+                                "links => links.map(link => ({title:link.textContent.trim(), href:link.href}))")
+                            return bool(discover_applications(links, plan.settings.base_url))
+                        except Exception:
+                            return False
+
+                    try:
+                        client.page.goto(plan.settings.base_url.rstrip("/") + "/", wait_until="domcontentloaded", timeout=90000)
+                    except Exception:
+                        pass
+                    deadline = time.monotonic() + 15
+                    while not signed_in() and time.monotonic() < deadline:
+                        time.sleep(1)
+                    if signed_in():
+                        log("Reusing existing MATS sign-in")
+                    else:
+                        report("Waiting for CAC sign-in to MATS")
+                        try:
+                            set_window_state(client.page, "normal")
+                            client.page.bring_to_front()
+                        except Exception:
+                            pass
+                        print("\nSign in to MATS with your CAC in the Chrome window; continuing automatically once the "
+                              "MATS homepage loads (or press Enter here to continue).", file=sys.stderr, flush=True)
+                        entered = threading.Event()
+                        threading.Thread(target=lambda: (sys.stdin.readline(), entered.set()), daemon=True).start()
+                        while not entered.is_set() and not signed_in():
+                            time.sleep(2)
+                    try:
+                        set_window_state(client.page, "normal" if show_browser else "minimized")
+                    except Exception:
+                        pass
+                    client.network_error = None
                 saved = 0
                 skipped_failed = 0
                 for index, job in enumerate(jobs, 1):
@@ -476,7 +572,10 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                     report(f"Run complete: {saved} figure(s) saved")
                 return saved
             finally:
-                report("Closing Chrome")
+                if local_only:
+                    report("Closing Chrome")
+                else:
+                    report("Leaving Chrome signed in for the next run")
                 browser.close()
     finally:
         lock.unlink(missing_ok=True)

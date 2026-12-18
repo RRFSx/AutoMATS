@@ -318,7 +318,8 @@ def fetch_date_range(settings: Settings, model: str, *, application: str = "surf
     """Return the (start, end) UTC date range MATS offers for `model`, or None if it cannot be read.
 
     Uses the same run lock, pacing state and signed-in Chrome as run_plan. Chrome connection and
-    sign-in failures raise RunError, and HTTP 429 raises Throttled after recording the cooldown.
+    sign-in failures raise RunError, MATS stop conditions raise FatalRunError, and HTTP 429 raises
+    Throttled after recording the cooldown. Only non-fatal failures to read the dates return None.
     """
     from automats.browser import Throttled
 
@@ -332,14 +333,16 @@ def fetch_date_range(settings: Settings, model: str, *, application: str = "surf
                 mats_session(manager, settings, pacer, show_browser=show_browser, log=log) as client:
             try:
                 return client.data_source_date_range(model, application)
-            except Throttled as error:
-                pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
-                raise
             except Exception as error:
-                # A 429 on a background request is stored by the client while the page wait times out.
-                if isinstance(client.network_error, Throttled):
-                    pacer.cooldown(client.network_error.retry_after, reason="MATS HTTP 429 rate-limit protection")
-                    raise client.network_error from error
+                # Stop conditions (HTTP 429/5xx, access denial or challenge) must stop the caller too. One
+                # seen on a background request is stored by the client while the page wait times out.
+                fatal = error if isinstance(error, FatalRunError) else client.network_error
+                if isinstance(fatal, FatalRunError):
+                    if isinstance(fatal, Throttled):
+                        pacer.cooldown(fatal.retry_after, reason="MATS HTTP 429 rate-limit protection")
+                    if fatal is error:
+                        raise
+                    raise fatal from error
                 if client.page.is_closed():
                     raise RunError("Chrome was closed while reading the MATS date range") from error
                 log(f"Could not read the MATS date range for {model}: {str(error).splitlines()[0]}")

@@ -2722,6 +2722,24 @@ class DateRangeTests(unittest.TestCase):
         self.assertEqual(popen.call_args.args[0][-1], "about:blank")
         self.assertFalse(any("gsl.noaa.gov" in arg for arg in popen.call_args.args[0]))
 
+    def test_mats_stop_conditions_are_not_swallowed_into_default_dates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(FatalRunError, "HTTP 503"):
+                self.fetch(Path(directory), FatalRunError("MATS returned HTTP 503; stopping"))
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("automats.runner.Path.home", return_value=Path(directory)), \
+                patch("playwright.sync_api.sync_playwright") as manager, \
+                patch("automats.browser.UpperAirBrowser") as client:
+            cdp_browser(manager).contexts[0].new_page.return_value.is_closed.return_value = False
+
+            def time_out(*args):
+                client.return_value.network_error = FatalRunError("MATS denied page access: HTTP 403")
+                raise RuntimeError("Timeout 15000ms exceeded")
+            client.return_value.data_source_date_range.side_effect = time_out
+            with self.assertRaisesRegex(FatalRunError, "HTTP 403"):
+                runner_module.fetch_date_range(Settings(), "rrfsv2x", log=lambda message: None)
+            self.assertFalse((Path(directory) / ".cache" / "automats" / "pacing.json").exists())
+
     def test_held_run_lock_blocks_the_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

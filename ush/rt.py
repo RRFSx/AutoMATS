@@ -23,6 +23,7 @@ from automats.config import ConfigError, recipe_settings
 from automats.runner import RunError, fetch_date_range
 
 LOCAL_ONLY_OPTIONS = ("--plan", "--slides-only", "--slide-only", "--metadata-only")
+RT_TAG = re.compile(r"\d{10}-\d{10}")
 
 
 def compute_default_dates():
@@ -54,6 +55,26 @@ def saved_run_dates(recipe_copy):
         return None, None
     start, end = _iso_hour(common.get("start")), _iso_hour(common.get("end"))
     return (start, end) if start and end else (None, None)
+
+
+def output_dir_arg(args):
+    """The --output-dir value among forwarded automats options (either form), or None."""
+    for index, arg in enumerate(args):
+        if arg == "--output-dir" and index + 1 < len(args):
+            return Path(args[index + 1])
+        if arg.startswith("--output-dir="):
+            return Path(arg.split("=", 1)[1])
+    return None
+
+
+def saved_run_recipe(folder):
+    """The real-time recipe a previous run copied into `folder`, preferring the one named by the folder's tag."""
+    named = folder / f"{folder.name}.yaml"
+    if RT_TAG.fullmatch(folder.name.removeprefix("rt_rrfsv2_")) and named.is_file():
+        return named
+    copies = sorted(path for path in folder.glob("rt_rrfsv2_*.yaml")
+                    if RT_TAG.fullmatch(path.stem.removeprefix("rt_rrfsv2_")))
+    return copies[-1] if copies else None
 
 
 def parse_dates(date_str):
@@ -129,13 +150,19 @@ def main(argv=None):
             usage(str(e))
             return 1
     elif any(arg in LOCAL_ONLY_OPTIONS for arg in forward_args):
-        # Local-only modes never contact MATS: reuse the newest existing real-time results folder's tag.
-        existing = sorted((ROOT / "results").glob("rt_rrfsv2_??????????-??????????"))
-        if existing:
-            tag = existing[-1].name.removeprefix("rt_rrfsv2_")
-            # Keep that run's own date settings (explicit or MATS default): they are part of each
-            # figure's fingerprint, so cached figures only match when the dates are unchanged.
-            start_iso, end_iso = saved_run_dates(existing[-1] / f"rt_rrfsv2_{tag}.yaml")
+        # Local-only modes never contact MATS: reuse the selected folder's tag and its own date settings
+        # (explicit or MATS default). Dates are part of each figure's fingerprint, so cached figures only
+        # match when they are unchanged. The folder is --output-dir if given, else the newest default one.
+        folder = output_dir_arg(forward_args)
+        if folder is None:
+            existing = sorted((ROOT / "results").glob("rt_rrfsv2_??????????-??????????"))
+            folder = existing[-1] if existing else None
+        recipe_copy = saved_run_recipe(folder) if folder is not None else None
+        if recipe_copy is not None:
+            tag = recipe_copy.stem.removeprefix("rt_rrfsv2_")
+            start_iso, end_iso = saved_run_dates(recipe_copy)
+        elif folder is not None and RT_TAG.fullmatch(folder.name.removeprefix("rt_rrfsv2_")):
+            tag = folder.name.removeprefix("rt_rrfsv2_")
         else:
             start_dt, end_dt = compute_default_dates()
             tag = f"{start_dt.strftime('%Y%m%d%H')}-{end_dt.strftime('%Y%m%d%H')}"

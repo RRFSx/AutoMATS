@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -1024,6 +1025,70 @@ def batch_pull_graphics_files(
     return results
 
 
+def remote_existing_dirs(cluster: str, username: str, paths: List[str]) -> Optional[set]:
+    """Returns which of `paths` are directories on `cluster`, or None if the HPC session cannot answer."""
+    if not paths:
+        return set()
+    script = "; ".join(f"[ -d {shlex.quote(p)} ] && echo {shlex.quote(p)}" for p in paths) + "; true"
+    cmd = [sys.executable, str(_resolve_ssh_helper_path()), cluster.lower()]
+    if username and username != "<your_username>":
+        cmd.extend(["-u", username])
+    cmd.extend(["--cmd", script])
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip() in paths}
+
+
+def missing_graphics_warnings(transfer_tasks: List[Dict[str, Any]]) -> List[str]:
+    """Explains, per experiment, which pygraf graphics could not be downloaded and the likely cause."""
+    groups: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+    seen: set = set()
+    for t in transfer_tasks:
+        local = Path(t["local_path"])
+        if str(local) in seen:
+            continue
+        seen.add(str(local))
+        key = (t.get("cluster", "HPC"), t.get("username", ""), t.get("experiment", "?"), t.get("comroot") or "")
+        group = groups.setdefault(key, {"total": 0, "missing": []})
+        group["total"] += 1
+        if not (local.exists() and local.stat().st_size > 0):
+            group["missing"].append(t["remote_path"])
+    missing_groups = {key: g for key, g in groups.items() if g["missing"]}
+    if not missing_groups:
+        return []
+
+    existing: Dict[str, Optional[set]] = {}
+    by_endpoint: Dict[Tuple[str, str], List[str]] = {}
+    for cluster, user, _, comroot in missing_groups:
+        if comroot:
+            by_endpoint.setdefault((cluster, user), []).append(comroot)
+    for (cluster, user), comroots in by_endpoint.items():
+        found = remote_existing_dirs(cluster, user, sorted(set(comroots)))
+        for comroot in comroots:
+            existing[f"{cluster}:{comroot}"] = None if found is None else (comroot in found)
+
+    total_missing = sum(len(g["missing"]) for g in missing_groups.values())
+    total = sum(g["total"] for g in groups.values())
+    lines = ["=" * 70, f"[!] Warning: {total_missing} of {total} pygraf graphics file(s) were not found on the HPC."]
+    for (cluster, _, experiment, comroot), group in missing_groups.items():
+        count = f"{len(group['missing'])} of {group['total']} missing"
+        state = existing.get(f"{cluster}:{comroot}")
+        if state is False:
+            lines.append(f"[!]   {experiment}: {count}; its COMROOT does not exist on {cluster}:")
+            lines.append(f"        {comroot}")
+        else:
+            lines.append(f"[!]   {experiment}: {count} on {cluster}, for example:")
+            lines.append(f"        {group['missing'][0]}")
+    lines.append("[!] Check COMROOT in the recipe and the cycles/forecast hours in the pygraf recipe;")
+    lines.append("    missing panels are shown as placeholders in the slides.")
+    lines.append("=" * 70)
+    return lines
+
+
 def resolve_graphics_recipe_path(recipe_name: str, base_recipe_path: Optional[Path]) -> Optional[Path]:
     """Finds the graphics recipe YAML file."""
     candidates = []
@@ -1300,6 +1365,8 @@ def process_graphics_slides(
                             "local_path": local_img,
                             "cluster": cluster,
                             "clean_name": clean_name,
+                            "experiment": exp_obj.name,
+                            "comroot": exp_obj.remote_comroot,
                         })
                 else:
                     exp_ref = spec.get("experiment", "first")
@@ -1327,6 +1394,8 @@ def process_graphics_slides(
                             "local_path": local_img,
                             "cluster": cluster,
                             "clean_name": clean_name,
+                            "experiment": exp_obj.name,
+                            "comroot": exp_obj.remote_comroot,
                         })
 
     newly_saved_graphics = 0
@@ -1343,10 +1412,14 @@ def process_graphics_slides(
             if not (loc.exists() and loc.stat().st_size > 0):
                 uncached_remote_dests.append(loc)
 
+        if has_outer_progress:
+            bound_progress.update("Downloading pygraf graphics from HPC")
         batch_pull_graphics_files(transfer_tasks)
         newly_saved_graphics += sum(
             1 for loc in uncached_remote_dests if loc.exists() and loc.stat().st_size > 0
         )
+        for line in missing_graphics_warnings(transfer_tasks):
+            _emit_warning(line)
 
     # Pull uncached MRMS observation figures
     if mrms_tasks:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from difflib import get_close_matches
 from hashlib import sha256
@@ -237,7 +237,7 @@ def sign_in_to_mats(page, base_url: str, *, show_browser: bool = False, log=prin
 
 @contextmanager
 def run_lock():
-    """Hold the AutoMATS run lock (shared with run_plan) so only one process drives MATS at a time."""
+    """Hold the AutoMATS run lock so only one process drives MATS (and its shared Chrome tab) at a time."""
     cache = Path.home() / ".cache" / "automats"
     cache.mkdir(parents=True, exist_ok=True)
     lock = cache / "run.lock"
@@ -251,6 +251,93 @@ def run_lock():
         yield lock
     finally:
         lock.unlink(missing_ok=True)
+
+
+def _no_report(message, **details) -> None:
+    pass
+
+
+@contextmanager
+def mats_session(manager, settings: Settings, pacer: QueryPacer, *, show_browser: bool = False,
+                 log=print, report=_no_report):
+    """Yield an UpperAirBrowser on a CAC-signed-in MATS tab of this user's persistent AutoMATS Chrome.
+
+    The caller holds the run lock and owns `pacer`: a persisted cooldown is waited out before MATS is
+    contacted, and an HTTP 429 during sign-in is recorded in it. On exit only this process's connection
+    is closed; Chrome keeps running, signed in, for the next run.
+    """
+    from automats.browser import Throttled, UpperAirBrowser
+
+    remaining = pacer.remaining()
+    if remaining > 0:
+        report(pacer.wait_reason, wait_seconds=remaining)
+    pacer.wait_ready()
+    report("Connecting to the AutoMATS Chrome session")
+    browser, reused = connect_persistent_chrome(manager, settings.base_url.rstrip("/") + "/")
+    log("Reusing the running AutoMATS Chrome session" if reused else "Started a new AutoMATS Chrome session")
+    try:
+        context = browser.contexts[0]
+        client = UpperAirBrowser(context, settings.base_url, minimize=not show_browser,
+                                 control_waiting_seconds=settings.control_waiting_seconds)
+        report("Checking for an existing MATS sign-in")
+        client.page = mats_page(context)
+        client.page.on("response", client._response)
+        try:
+            sign_in_to_mats(client.page, settings.base_url, show_browser=show_browser, log=log, report=report)
+        except Throttled as error:
+            pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
+            raise
+        client.network_error = None  # responses seen during sign-in are not plotting errors
+        yield client
+    finally:
+        report("Leaving Chrome signed in for the next run")
+        browser.close()
+
+
+@contextmanager
+def local_chrome(manager, *, show_browser: bool = False, report=_no_report):
+    """Yield a context of a fresh local Chrome for work that never contacts MATS; Chrome quits on exit."""
+    report("Launching Chrome")
+    browser = manager.chromium.launch(
+        channel="chrome",
+        headless=not show_browser,
+        args=CHROMIUM_ARGS,
+        ignore_default_args=CHROMIUM_IGNORE_DEFAULT_ARGS,
+    )
+    try:
+        yield browser.new_context(viewport={"width": 1600, "height": 1400}, user_agent=DEFAULT_USER_AGENT)
+    finally:
+        report("Closing Chrome")
+        browser.close()
+
+
+def fetch_date_range(settings: Settings, model: str, *, application: str = "surface",
+                     show_browser: bool = False, log=print):
+    """Return the (start, end) UTC date range MATS offers for `model`, or None if it cannot be read.
+
+    Uses the same run lock, pacing state and signed-in Chrome as run_plan. Chrome connection and
+    sign-in failures raise RunError, and HTTP 429 raises Throttled after recording the cooldown.
+    """
+    from automats.browser import Throttled
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as error:
+        raise RunError("Playwright is missing; install AutoMATS's declared dependencies first") from error
+    with run_lock() as lock:
+        pacer = QueryPacer(settings, state_path=lock.parent / "pacing.json")
+        with sync_playwright() as manager, \
+                mats_session(manager, settings, pacer, show_browser=show_browser, log=log) as client:
+            try:
+                return client.data_source_date_range(model, application)
+            except Throttled as error:
+                pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
+                raise
+            except Exception as error:
+                if client.page.is_closed():
+                    raise RunError("Chrome was closed while reading the MATS date range") from error
+                log(f"Could not read the MATS date range for {model}: {str(error).splitlines()[0]}")
+                return None
 
 
 def is_png(image: bytes) -> bool:
@@ -538,27 +625,18 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                 pass
 
     report("Initializing browser automation")
-    from automats.browser import FatalRunError as BrowserFatalRunError, Throttled, UpperAirBrowser, annotate_image
+    from automats.browser import FatalRunError as BrowserFatalRunError, Throttled, annotate_image
 
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as error:
         raise RunError("Playwright is missing; install AutoMATS's declared dependencies first") from error
-    cache = Path.home() / ".cache" / "automats"
-    cache.mkdir(parents=True, exist_ok=True)
-    lock = cache / "run.lock"
     report("Checking the run lock")
-    try:
-        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as error:
-        raise lock_error(lock) from error
-    try:
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(str(os.getpid()))
+    with run_lock() as lock:
         report("Reading previous figure metadata")
         store = ResultStore(output, plan.settings.base_url)
         copy_used_recipes(plan, output)
-        pacer = QueryPacer(plan.settings, state_path=cache / "pacing.json")
+        pacer = QueryPacer(plan.settings, state_path=lock.parent / "pacing.json")
         jobs = [job for job in plan.jobs if not metadata_only or
                 (not store.completed(job) and store.completed(job, current_style=False))]
         if not jobs:
@@ -573,176 +651,134 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                 log(f"All {len(jobs)} figures already exist in {output}; skipping MATS queries (use --update to regenerate)")
                 return 0
         report("Starting browser automation", completed=0, total=len(jobs))
-        with sync_playwright() as manager:
-            local_only = metadata_only
-            # MATS runs use a visible Chrome for the CAC sign-in, minimized afterwards (the headless
-            # option is ignored for them); metadata-only runs never contact MATS and stay headless.
-            run_headless = local_only and not show_browser
-            if local_only:
-                report("Launching Chrome")
-                browser = manager.chromium.launch(
-                    channel="chrome",
-                    headless=run_headless,
-                    args=CHROMIUM_ARGS,
-                    ignore_default_args=CHROMIUM_IGNORE_DEFAULT_ARGS,
-                )
+        # MATS runs use the persistent Chrome (visible for the CAC sign-in, minimized afterwards; the headless
+        # option does not apply to them). Metadata-only runs never contact MATS and use a throwaway Chrome.
+        with sync_playwright() as manager, ExitStack() as session:
+            if metadata_only:
+                context = session.enter_context(local_chrome(manager, show_browser=show_browser, report=report))
             else:
-                remaining = pacer.remaining()
-                if remaining > 0:
-                    report(pacer.wait_reason, wait_seconds=remaining)
-                pacer.wait_ready()
-                report("Connecting to the AutoMATS Chrome session")
-                browser, reused = connect_persistent_chrome(manager, plan.settings.base_url.rstrip("/") + "/")
-                log("Reusing the running AutoMATS Chrome session" if reused else "Started a new AutoMATS Chrome session")
-            try:
-                if local_only:
-                    context = browser.new_context(
-                        viewport={"width": 1600, "height": 1400},
-                        user_agent=DEFAULT_USER_AGENT,
-                    )
-                else:
-                    context = browser.contexts[0]
-                client = UpperAirBrowser(context, plan.settings.base_url,
-                                         minimize=not (run_headless or show_browser),
-                                         control_waiting_seconds=plan.settings.control_waiting_seconds)
-                if not local_only:
-                    report("Checking for an existing MATS sign-in")
-                    client.page = mats_page(context)
-                    client.page.on("response", client._response)
+                client = session.enter_context(mats_session(manager, plan.settings, pacer, show_browser=show_browser,
+                                                            log=log, report=report))
+                try:
+                    browser_info = client.page.evaluate("""
+                        () => ({
+                            webdriver: navigator.webdriver,
+                            userAgent: navigator.userAgent,
+                            visibility: document.visibilityState
+                        })
+                    """)
+                    # log(f"Browser diagnostics: {browser_info}")  # gge.debug
+                except Exception as error:
+                    log(f"Browser diagnostics unavailable: {error}")
+                client.network_error = None
+            saved = 0
+            skipped_failed = 0
+            for index, job in enumerate(jobs, 1):
+                if limit is not None and saved >= limit:
+                    break
+                label = Path(job.relative_path).name
+                if not update and not metadata_only and figure_exists(output, job.relative_path):
+                    report(f"Skipping existing figure: {label}", completed=index, total=len(jobs))
+                    log(f"[{index}/{len(jobs)}] Skip existing: {job.relative_path}")
+                    continue
+                report(f"Preparing {label}", completed=index - 1, total=len(jobs))
+                if metadata_only:
+                    report(f"Updating local image metadata: {label}")
+                    log(f"[{index}/{len(jobs)}] Add metadata locally: {job.relative_path}")
+                    page = context.new_page()
                     try:
-                        sign_in_to_mats(client.page, plan.settings.base_url, show_browser=show_browser,
-                                        log=log, report=report)
-                    except Throttled as error:
-                        pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
-                        raise
-                    try:
-                        browser_info = client.page.evaluate("""
-                            () => ({
-                                webdriver: navigator.webdriver,
-                                userAgent: navigator.userAgent,
-                                visibility: document.visibilityState
-                            })
-                        """)
-                        # log(f"Browser diagnostics: {browser_info}")  # gge.debug
-                    except Exception as error:
-                        log(f"Browser diagnostics unavailable: {error}") 
-                    client.network_error = None
-                saved = 0
-                skipped_failed = 0
-                for index, job in enumerate(jobs, 1):
-                    if limit is not None and saved >= limit:
-                        break
-                    label = Path(job.relative_path).name
-                    if not update and not metadata_only and figure_exists(output, job.relative_path):
-                        report(f"Skipping existing figure: {label}", completed=index, total=len(jobs))
-                        log(f"[{index}/{len(jobs)}] Skip existing: {job.relative_path}")
-                        continue
-                    report(f"Preparing {label}", completed=index - 1, total=len(jobs))
-                    if metadata_only:
-                        report(f"Updating local image metadata: {label}")
-                        log(f"[{index}/{len(jobs)}] Add metadata locally: {job.relative_path}")
-                        page = context.new_page()
-                        try:
-                            image = (output / job.relative_path).read_bytes()
-                            metadata = dict(store.state["results"][job.relative_path]["mats"])
-                            metadata.pop("disclaimer", None)
-                            image, metadata["figure"] = annotate_image(
-                                page, job, image, metadata.get("figure"),
-                                effective_settings=metadata.get("effective_settings"),
-                                plotted_curves=metadata.get("curves"),
-                                plot_params=metadata.get("plot_params"),
-                            )
-                            store.save(job, image, metadata)
-                            saved += 1
-                            report(f"Updated {label}", completed=index)
-                        finally:
-                            page.close()
-                        continue
-                    submitted = False
-                    query_pending = False
-                    try:
-                        for attempt in range(1, plan.settings.max_attempts + 1):
-                            remaining = pacer.remaining()
-                            if remaining > 0:
-                                report(pacer.wait_reason, wait_seconds=remaining)
-                            pacer.wait_ready()
-                            report(f"Preparing MATS controls and validating curves: {label}")
-                            try:
-                                client.prepare(job)
-                                break
-                            except Throttled as error:
-                                pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
-                                if attempt == plan.settings.max_attempts:
-                                    raise
-                                log(f"{error}; cooling down before retrying page preparation")
+                        image = (output / job.relative_path).read_bytes()
+                        metadata = dict(store.state["results"][job.relative_path]["mats"])
+                        metadata.pop("disclaimer", None)
+                        image, metadata["figure"] = annotate_image(
+                            page, job, image, metadata.get("figure"),
+                            effective_settings=metadata.get("effective_settings"),
+                            plotted_curves=metadata.get("curves"),
+                            plot_params=metadata.get("plot_params"),
+                        )
+                        store.save(job, image, metadata)
+                        saved += 1
+                        report(f"Updated {label}", completed=index)
+                    finally:
+                        page.close()
+                    continue
+                submitted = False
+                query_pending = False
+                try:
+                    for attempt in range(1, plan.settings.max_attempts + 1):
                         remaining = pacer.remaining()
                         if remaining > 0:
                             report(pacer.wait_reason, wait_seconds=remaining)
-                        pacer.before_query()
-                        log(f"[{index}/{len(jobs)}] {job.relative_path}")
-                        report(f"Querying MATS and exporting image: {label}")
-                        submitted = True
-                        query_pending = True
-                        image, metadata = client.plot(job)
-                        query_pending = False
-                        report(f"Saving PNG and metadata: {label}")
-                        store.save(job, image, metadata)
-                        saved += 1
-                        pacer.after_plot()
-                        report(f"Saved {label}", completed=index)
-                    except (FatalRunError, BrowserFatalRunError) as error:
-                        if isinstance(error, Throttled):
+                        pacer.wait_ready()
+                        report(f"Preparing MATS controls and validating curves: {label}")
+                        try:
+                            client.prepare(job)
+                            break
+                        except Throttled as error:
                             pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
-                        elif query_pending:
-                            pacer.cooldown(reason="Previous submitted query may still be running")
-                        if submitted:
-                            log("Stopped after a submitted query; no query retries or further plots will be sent")
-                        stage = "after submitting a plot query" if submitted else "before submitting this figure's plot query"
-                        raise FatalRunError(
-                            f"Plot {job.name!r} ({job.application} / {job.plot_type}), figure {job.relative_path!r}: "
-                            f"{error} Stopped {stage}; {saved} figure(s) saved during this run are retained."
-                        ) from error
-                    except RunError as error:
-                        if submitted and "Query completion is unknown" in str(error):
-                            if query_pending:
-                                pacer.cooldown(reason="Previous submitted query may still be running")
-                            log("Stopped after a submitted query; no query retries or further plots will be sent")
-                            raise FatalRunError(
-                                f"Plot {job.name!r} ({job.application} / {job.plot_type}), figure {job.relative_path!r}: "
-                                f"{error} Stopped after submitting a plot query; {saved} figure(s) saved during this run are retained."
-                            ) from error
-                        if submitted:
-                            pacer.after_plot()
-                        reset = getattr(client, "reset", None)
-                        if callable(reset):
-                            reset()
-                        reason = str(error)
-                        skipped_failed += 1
-                        log(
-                            f"[{index}/{len(jobs)}] Skip failed: Plot {job.name!r} "
-                            f"({job.application} / {job.plot_type}), figure {job.relative_path!r}: {reason}"
-                        )
-                        report(f"Skipped failed figure: {label}", completed=index)
-                        if failures is not None:
-                            failures.append((job, reason))
-                        continue
-                    except BaseException:
+                            if attempt == plan.settings.max_attempts:
+                                raise
+                            log(f"{error}; cooling down before retrying page preparation")
+                    remaining = pacer.remaining()
+                    if remaining > 0:
+                        report(pacer.wait_reason, wait_seconds=remaining)
+                    pacer.before_query()
+                    log(f"[{index}/{len(jobs)}] {job.relative_path}")
+                    report(f"Querying MATS and exporting image: {label}")
+                    submitted = True
+                    query_pending = True
+                    image, metadata = client.plot(job)
+                    query_pending = False
+                    report(f"Saving PNG and metadata: {label}")
+                    store.save(job, image, metadata)
+                    saved += 1
+                    pacer.after_plot()
+                    report(f"Saved {label}", completed=index)
+                except (FatalRunError, BrowserFatalRunError) as error:
+                    if isinstance(error, Throttled):
+                        pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
+                    elif query_pending:
+                        pacer.cooldown(reason="Previous submitted query may still be running")
+                    if submitted:
+                        log("Stopped after a submitted query; no query retries or further plots will be sent")
+                    stage = "after submitting a plot query" if submitted else "before submitting this figure's plot query"
+                    raise FatalRunError(
+                        f"Plot {job.name!r} ({job.application} / {job.plot_type}), figure {job.relative_path!r}: "
+                        f"{error} Stopped {stage}; {saved} figure(s) saved during this run are retained."
+                    ) from error
+                except RunError as error:
+                    if submitted and "Query completion is unknown" in str(error):
                         if query_pending:
                             pacer.cooldown(reason="Previous submitted query may still be running")
-                        if submitted:
-                            log("Stopped after a submitted query; no query retries or further plots will be sent")
-                        raise
-                if skipped_failed:
-                    log(f"Completed with {skipped_failed} skipped failed figure(s); {saved} figure(s) saved during this run")
-                    report(f"Run complete: {saved} figure(s) saved, {skipped_failed} failed")
-                else:
-                    report(f"Run complete: {saved} figure(s) saved")
-                return saved
-            finally:
-                if local_only:
-                    report("Closing Chrome")
-                else:
-                    report("Leaving Chrome signed in for the next run")
-                browser.close()
-    finally:
-        lock.unlink(missing_ok=True)
+                        log("Stopped after a submitted query; no query retries or further plots will be sent")
+                        raise FatalRunError(
+                            f"Plot {job.name!r} ({job.application} / {job.plot_type}), figure {job.relative_path!r}: "
+                            f"{error} Stopped after submitting a plot query; {saved} figure(s) saved during this run are retained."
+                        ) from error
+                    if submitted:
+                        pacer.after_plot()
+                    reset = getattr(client, "reset", None)
+                    if callable(reset):
+                        reset()
+                    reason = str(error)
+                    skipped_failed += 1
+                    log(
+                        f"[{index}/{len(jobs)}] Skip failed: Plot {job.name!r} "
+                        f"({job.application} / {job.plot_type}), figure {job.relative_path!r}: {reason}"
+                    )
+                    report(f"Skipped failed figure: {label}", completed=index)
+                    if failures is not None:
+                        failures.append((job, reason))
+                    continue
+                except BaseException:
+                    if query_pending:
+                        pacer.cooldown(reason="Previous submitted query may still be running")
+                    if submitted:
+                        log("Stopped after a submitted query; no query retries or further plots will be sent")
+                    raise
+            if skipped_failed:
+                log(f"Completed with {skipped_failed} skipped failed figure(s); {saved} figure(s) saved during this run")
+                report(f"Run complete: {saved} figure(s) saved, {skipped_failed} failed")
+            else:
+                report(f"Run complete: {saved} figure(s) saved")
+            return saved

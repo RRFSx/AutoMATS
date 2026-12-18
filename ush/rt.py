@@ -19,9 +19,8 @@ if venv_python.is_file() and Path(sys.prefix).resolve() != venv_dir.resolve():
 sys.path.insert(0, str(ROOT / "src"))
 
 from automats.cli import main as automats_main
-from automats.browser import Throttled
-from automats.config import Settings
-from automats.runner import QueryPacer, RunError, run_lock
+from automats.config import ConfigError, recipe_settings
+from automats.runner import RunError, fetch_date_range
 
 LOCAL_ONLY_OPTIONS = ("--plan", "--slides-only", "--slide-only", "--metadata-only")
 
@@ -37,74 +36,6 @@ def compute_default_dates():
     day = min(end.day, calendar.monthrange(year, month)[1])
     start = end.replace(year=year, month=month, day=day)
     return start, end
-
-
-def fetch_mats_date_range(base_url="https://gsl.noaa.gov/mats", model="rrfsv2x", show_browser=False):
-    """Query MATS for the active latest date range of the model in the MATS database."""
-    # Hold the run lock so this lookup never navigates a tab that a running plot job is using.
-    # The pacing state is shared with run_plan, so a persisted 429 cooldown is honored and extended here too.
-    with run_lock() as lock:
-        pacer = QueryPacer(Settings(base_url=base_url), state_path=lock.parent / "pacing.json")
-        if pacer.remaining() > 0:
-            print(f"{pacer.wait_reason}: waiting {pacer.remaining():.0f} s before contacting MATS", file=sys.stderr)
-        pacer.wait_ready()
-        try:
-            return _fetch_mats_date_range(base_url, model, show_browser)
-        except Throttled as error:
-            pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
-            raise
-
-
-def _fetch_mats_date_range(base_url, model, show_browser):
-    """Return the date range, or None if it cannot be read; sign-in and connection errors propagate."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return None
-    from automats.runner import connect_persistent_chrome, mats_page, sign_in_to_mats
-    from automats.browser import UpperAirBrowser
-
-    with sync_playwright() as p:
-        # Use the signed-in AutoMATS Chrome, starting it if it is not running.
-        browser, _ = connect_persistent_chrome(p, base_url.rstrip("/") + "/")
-        try:
-            context = browser.contexts[0]
-            client = UpperAirBrowser(context, base_url, minimize=not show_browser)
-            client.application = "surface"
-            client.expected = {}
-            client.page = mats_page(context)
-            client.page.on("response", client._response)
-            # Raises Throttled (HTTP 429) or RunError (Chrome closed, server error); let main report them.
-            sign_in_to_mats(client.page, base_url, show_browser=show_browser)
-            client.network_error = None
-            try:
-                return _read_date_range(client, base_url, model)
-            except Throttled:
-                raise
-            except Exception:
-                return None
-        finally:
-            browser.close()
-
-
-def _read_date_range(client, base_url, model):
-    client._open_page(f"{base_url.rstrip('/')}/surface")
-    # Numeric polling: requestAnimationFrame polling can stall while Chrome is minimized.
-    client.page.wait_for_function(
-        '() => typeof matsParamUtils !== "undefined" && (matsParamUtils.getOptionsForParam("data-source") || []).length > 0',
-        timeout=15000, polling=250,
-    )
-    client.page.select_option("#plotTypes-selector", value="TimeSeries")
-    client.page.wait_for_function('value => Session.get("plotType") === value', arg="TimeSeries", polling=250)
-    client._settle_controls()
-    client._set("data-source", model)
-    dates_str = client.page.evaluate('() => matsParamUtils.getValueForParamName("dates")')
-    if not dates_str or " - " not in dates_str:
-        return None
-    s_str, e_str = dates_str.split(" - ")
-    s_dt = datetime.strptime(s_str.strip(), "%m/%d/%Y %H:%M").replace(tzinfo=timezone.utc)
-    e_dt = datetime.strptime(e_str.strip(), "%m/%d/%Y %H:%M").replace(tzinfo=timezone.utc)
-    return s_dt, e_dt
 
 
 def parse_dates(date_str):
@@ -160,6 +91,13 @@ def main(argv=None):
             forward_args.append(arg)
         i += 1
 
+    baseline_recipe = ROOT / "recipes" / "baseline.yaml"
+    if not baseline_recipe.is_file():
+        print(f"Error: Baseline recipe not found at {baseline_recipe}", file=sys.stderr)
+        return 1
+    with open(baseline_recipe, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
     start_iso = None
     end_iso = None
 
@@ -181,10 +119,12 @@ def main(argv=None):
             start_dt, end_dt = compute_default_dates()
             tag = f"{start_dt.strftime('%Y%m%d%H')}-{end_dt.strftime('%Y%m%d%H')}"
     else:
-        # Discover the actual date range from the MATS database to name the output tag
+        # Discover the actual date range from the MATS database to name the output tag,
+        # using the baseline recipe's MATS site and pacing settings.
         try:
-            resolved = fetch_mats_date_range(show_browser="--show-browser" in forward_args)
-        except RunError as error:
+            settings = recipe_settings(data)
+            resolved = fetch_date_range(settings, "rrfsv2x", show_browser="--show-browser" in forward_args)
+        except (ConfigError, RunError) as error:
             print(f"Error: {error}", file=sys.stderr)
             return 1
         if resolved is not None:
@@ -192,14 +132,6 @@ def main(argv=None):
         else:
             start_dt, end_dt = compute_default_dates()
             tag = f"{start_dt.strftime('%Y%m%d%H')}-{end_dt.strftime('%Y%m%d%H')}"
-
-    baseline_recipe = ROOT / "recipes" / "baseline.yaml"
-    if not baseline_recipe.is_file():
-        print(f"Error: Baseline recipe not found at {baseline_recipe}", file=sys.stderr)
-        return 1
-
-    with open(baseline_recipe, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
 
     # Overwrite experiments for real-time comparison
     data["experiments"] = [

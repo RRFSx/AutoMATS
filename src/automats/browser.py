@@ -680,6 +680,28 @@ class UpperAirBrowser:
         if "Just a moment" in self.page.title():
             raise FatalRunError("MATS access challenge: stop and use an authorized browser session")
 
+    def data_source_date_range(self, data_source: str, application: str = "surface"):
+        """Return the (start, end) UTC datetimes MATS offers for a data source, or None if it shows none."""
+        self.application = application
+        self.expected = {}
+        self._open_page(f"{self.base_url}/{application}")
+        # Numeric polling: requestAnimationFrame polling can stall while Chrome is minimized.
+        self.page.wait_for_function(
+            '() => typeof matsParamUtils !== "undefined" && '
+            '(matsParamUtils.getOptionsForParam("data-source") || []).length > 0',
+            timeout=15000, polling=250,
+        )
+        self.page.select_option("#plotTypes-selector", value="TimeSeries")
+        self.page.wait_for_function('value => Session.get("plotType") === value', arg="TimeSeries", polling=250)
+        self._settle_controls()
+        self._set("data-source", data_source)
+        dates = self.page.evaluate('() => matsParamUtils.getValueForParamName("dates")')
+        if not dates or " - " not in dates:
+            return None
+        start, end = (datetime.strptime(value.strip(), "%m/%d/%Y %H:%M").replace(tzinfo=timezone.utc)
+                      for value in dates.split(" - ", 1))
+        return start, end
+
     def _parameters(self) -> list[dict]:
         return self.page.evaluate(PARAMETERS)
 

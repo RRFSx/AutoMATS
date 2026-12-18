@@ -2649,6 +2649,79 @@ class SignInTests(unittest.TestCase):
             self.assertFalse((Path(directory) / ".cache" / "automats" / "run.lock").exists())
 
 
+class DateRangeTests(unittest.TestCase):
+    """fetch_date_range shares run_plan's lock, pacing and signed-in Chrome session."""
+
+    def fetch(self, root, outcome):
+        with patch("automats.runner.Path.home", return_value=root), \
+                patch("playwright.sync_api.sync_playwright") as manager, \
+                patch("automats.browser.UpperAirBrowser") as client:
+            page = cdp_browser(manager).contexts[0].new_page.return_value
+            page.is_closed.return_value = outcome == "closed"
+            lookup = client.return_value.data_source_date_range
+            if isinstance(outcome, tuple):
+                lookup.return_value = outcome
+            else:
+                lookup.side_effect = outcome if isinstance(outcome, Exception) else RuntimeError("timeout")
+            try:
+                return runner_module.fetch_date_range(Settings(), "rrfsv2x", log=lambda message: None)
+            finally:
+                lookup.assert_called_once_with("rrfsv2x", "surface")
+                cdp_browser(manager).close.assert_called_once()
+                self.assertFalse((root / ".cache" / "automats" / "run.lock").exists())
+
+    def test_returns_the_range_read_from_mats(self):
+        expected = ("start", "end")
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.fetch(Path(directory), expected), expected)
+
+    def test_unreadable_range_returns_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(self.fetch(Path(directory), "unreadable"))
+
+    def test_closed_chrome_is_an_error_not_a_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RunError, "Chrome was closed"):
+                self.fetch(Path(directory), "closed")
+
+    def test_rate_limit_is_persisted_for_later_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(Throttled):
+                self.fetch(root, Throttled("MATS returned HTTP 429", 600))
+            state = json.loads((root / ".cache" / "automats" / "pacing.json").read_text(encoding="utf-8"))
+            self.assertGreater(state["next_request_at"] - time.time(), 590)
+            self.assertIn("429", state["reason"])
+
+    def test_held_run_lock_blocks_the_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lock = root / ".cache" / "automats" / "run.lock"
+            lock.parent.mkdir(parents=True)
+            lock.write_text("12345")
+            with patch("automats.runner.Path.home", return_value=root), \
+                    patch("playwright.sync_api.sync_playwright") as manager:
+                with self.assertRaisesRegex(RunError, "run lock exists"):
+                    runner_module.fetch_date_range(Settings(), "rrfsv2x")
+                manager.assert_not_called()
+
+    def test_client_parses_the_mats_dates_value(self):
+        from datetime import datetime, timezone
+        client = UpperAirBrowser(MagicMock(), "https://gsl.noaa.gov/mats")
+        client.page = MagicMock()
+        with patch.object(client, "_open_page") as open_page, patch.object(client, "_settle_controls"), \
+                patch.object(client, "_set") as set_parameter:
+            client.page.evaluate.return_value = "11/18/2026 00:00 - 12/17/2026 23:00"
+            self.assertEqual(client.data_source_date_range("rrfsv2x"), (
+                datetime(2026, 11, 18, tzinfo=timezone.utc), datetime(2026, 12, 17, 23, tzinfo=timezone.utc)))
+            open_page.assert_called_once_with("https://gsl.noaa.gov/mats/surface")
+            set_parameter.assert_called_once_with("data-source", "rrfsv2x")
+            for call in client.page.wait_for_function.call_args_list:
+                self.assertEqual(call.kwargs.get("polling"), 250)  # minimized Chrome stalls frame polling
+            client.page.evaluate.return_value = ""
+            self.assertIsNone(client.data_source_date_range("rrfsv2x"))
+
+
 class PersistentChromeTests(unittest.TestCase):
     def setUp(self):
         self.connect = _session_patchers[0].temp_original

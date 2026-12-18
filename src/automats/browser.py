@@ -666,6 +666,13 @@ class UpperAirBrowser:
             response = self.page.goto(url, wait_until="domcontentloaded", timeout=90000)
         except BrowserTimeout as error:
             raise FatalRunError(f"Timed out loading MATS page {url}") from error
+        finally:
+            # Chrome may restore the window when a new MATS application loads; keep it minimized.
+            if self.minimize:
+                try:
+                    minimize_window(self.page)
+                except Exception:
+                    pass
         if self.network_error:
             raise self.network_error
         if response and response.status >= 400:

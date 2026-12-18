@@ -71,6 +71,55 @@ def set_window_state(page, state: str) -> None:
         session.detach()
 
 
+def mats_page(context):
+    """Reuse the signed-in Chrome's first tab (or open one) at the standard plotting size."""
+    pages = [page for page in context.pages if not page.is_closed()]
+    page = pages[0] if pages else context.new_page()
+    page.set_viewport_size({"width": 1600, "height": 1400})
+    return page
+
+
+def sign_in_to_mats(page, base_url: str, *, show_browser: bool = False, log=print, report=None) -> None:
+    """Open the MATS homepage; if not signed in, show Chrome and wait for the CAC sign-in."""
+    from automats.browser import discover_applications
+
+    def signed_in() -> bool:
+        try:
+            links = page.locator("a[href]").evaluate_all(
+                "links => links.map(link => ({title:link.textContent.trim(), href:link.href}))")
+            return bool(discover_applications(links, base_url))
+        except Exception:
+            return False
+
+    try:
+        page.goto(base_url.rstrip("/") + "/", wait_until="domcontentloaded", timeout=90000)
+    except Exception:
+        pass
+    deadline = time.monotonic() + 15
+    while not signed_in() and time.monotonic() < deadline:
+        time.sleep(1)
+    if signed_in():
+        log("Reusing existing MATS sign-in")
+    else:
+        if report is not None:
+            report("Waiting for CAC sign-in to MATS")
+        try:
+            set_window_state(page, "normal")
+            page.bring_to_front()
+        except Exception:
+            pass
+        print("\nSign in to MATS with your CAC in the Chrome window; continuing automatically once the "
+              "MATS homepage loads (or press Enter here to continue).", file=sys.stderr, flush=True)
+        entered = threading.Event()
+        threading.Thread(target=lambda: (sys.stdin.readline(), entered.set()), daemon=True).start()
+        while not entered.is_set() and not signed_in():
+            time.sleep(2)
+    try:
+        set_window_state(page, "normal" if show_browser else "minimized")
+    except Exception:
+        pass
+
+
 def is_png(image: bytes) -> bool:
     return image.startswith(PNG_SIGNATURE) and image.endswith(PNG_END)
 
@@ -356,7 +405,7 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                 pass
 
     report("Initializing browser automation")
-    from automats.browser import FatalRunError as BrowserFatalRunError, Throttled, UpperAirBrowser, annotate_image, discover_applications
+    from automats.browser import FatalRunError as BrowserFatalRunError, Throttled, UpperAirBrowser, annotate_image
 
     try:
         from playwright.sync_api import sync_playwright
@@ -420,45 +469,21 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                                          control_waiting_seconds=plan.settings.control_waiting_seconds)
                 if not local_only:
                     report("Checking for an existing MATS sign-in")
-                    pages = [page for page in context.pages if not page.is_closed()]
-                    client.page = pages[0] if pages else context.new_page()
-                    client.page.set_viewport_size({"width": 1600, "height": 1400})
+                    client.page = mats_page(context)
                     client.page.on("response", client._response)
-
-                    def signed_in() -> bool:
-                        try:
-                            links = client.page.locator("a[href]").evaluate_all(
-                                "links => links.map(link => ({title:link.textContent.trim(), href:link.href}))")
-                            return bool(discover_applications(links, plan.settings.base_url))
-                        except Exception:
-                            return False
-
+                    sign_in_to_mats(client.page, plan.settings.base_url, show_browser=show_browser,
+                                    log=log, report=report)
                     try:
-                        client.page.goto(plan.settings.base_url.rstrip("/") + "/", wait_until="domcontentloaded", timeout=90000)
-                    except Exception:
-                        pass
-                    deadline = time.monotonic() + 15
-                    while not signed_in() and time.monotonic() < deadline:
-                        time.sleep(1)
-                    if signed_in():
-                        log("Reusing existing MATS sign-in")
-                    else:
-                        report("Waiting for CAC sign-in to MATS")
-                        try:
-                            set_window_state(client.page, "normal")
-                            client.page.bring_to_front()
-                        except Exception:
-                            pass
-                        print("\nSign in to MATS with your CAC in the Chrome window; continuing automatically once the "
-                              "MATS homepage loads (or press Enter here to continue).", file=sys.stderr, flush=True)
-                        entered = threading.Event()
-                        threading.Thread(target=lambda: (sys.stdin.readline(), entered.set()), daemon=True).start()
-                        while not entered.is_set() and not signed_in():
-                            time.sleep(2)
-                    try:
-                        set_window_state(client.page, "normal" if show_browser else "minimized")
-                    except Exception:
-                        pass
+                        browser_info = client.page.evaluate("""
+                            () => ({
+                                webdriver: navigator.webdriver,
+                                userAgent: navigator.userAgent,
+                                visibility: document.visibilityState
+                            })
+                        """)
+                        # log(f"Browser diagnostics: {browser_info}")  # gge.debug
+                    except Exception as error:
+                        log(f"Browser diagnostics unavailable: {error}") 
                     client.network_error = None
                 saved = 0
                 skipped_failed = 0

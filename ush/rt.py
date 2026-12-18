@@ -34,29 +34,23 @@ def compute_default_dates():
     return start, end
 
 
-def fetch_mats_date_range(base_url="https://gsl.noaa.gov/mats", model="rrfsv2x"):
+def fetch_mats_date_range(base_url="https://gsl.noaa.gov/mats", model="rrfsv2x", show_browser=False):
     """Query MATS for the active latest date range of the model in the MATS database."""
     try:
         from playwright.sync_api import sync_playwright
-        from automats.runner import CHROMIUM_ARGS, CHROMIUM_IGNORE_DEFAULT_ARGS, DEFAULT_USER_AGENT
+        from automats.runner import connect_persistent_chrome, mats_page, sign_in_to_mats
         from automats.browser import UpperAirBrowser
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                channel="chrome",
-                headless=True,
-                args=CHROMIUM_ARGS,
-                ignore_default_args=CHROMIUM_IGNORE_DEFAULT_ARGS,
-            )
+            # Use the signed-in AutoMATS Chrome, starting it if it is not running.
+            browser, _ = connect_persistent_chrome(p, base_url.rstrip("/") + "/")
             try:
-                context = browser.new_context(
-                    viewport={"width": 1600, "height": 1400},
-                    user_agent=DEFAULT_USER_AGENT,
-                )
-                client = UpperAirBrowser(context, base_url)
+                context = browser.contexts[0]
+                client = UpperAirBrowser(context, base_url, minimize=not show_browser)
                 client.application = "surface"
                 client.expected = {}
-                client.page = context.new_page()
+                client.page = mats_page(context)
+                sign_in_to_mats(client.page, base_url, show_browser=show_browser, log=status)
                 client._open_page(f"{base_url.rstrip('/')}/surface")
                 client.page.wait_for_function(
                     '() => typeof matsParamUtils !== "undefined" && (matsParamUtils.getOptionsForParam("data-source") || []).length > 0',
@@ -146,7 +140,7 @@ def main(argv=None):
             return 1
     else:
         # Discover the actual date range from the MATS database to name the output tag
-        resolved = fetch_mats_date_range()
+        resolved = fetch_mats_date_range(show_browser="--show-browser" in forward_args)
         if resolved is not None:
             tag = f"{resolved[0].strftime('%Y%m%d%H')}-{resolved[1].strftime('%Y%m%d%H')}"
         else:

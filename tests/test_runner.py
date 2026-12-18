@@ -11,14 +11,39 @@ import tempfile
 import time
 import unittest
 import zlib
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from automats.config import Settings, STATISTICS, build_plan, load_plan
 from automats.browser import EXPORT_IMAGE, Throttled, UpperAirBrowser, annotate_image, discover_applications, figure_header, minimize_window, resolve_application, retry_after_seconds
 from automats.cli import ProgressDisplay, main
 from automats.runner import CHROMIUM_ARGS, CHROMIUM_IGNORE_DEFAULT_ARGS, DEFAULT_USER_AGENT, FIGURE_STYLE_VERSION, FatalRunError, PNG_SIGNATURE, QueryPacer, ResolutionError, ResultStore, RunError, figure_exists, is_png, lock_error, resolve_option, run_plan, validate_curves, validate_effective_curves
 from automats.slides import SlideError, build_slides
+import automats.runner as runner_module
 from test_config import example
+
+
+_session_patchers = []
+
+
+def setUpModule():
+    # Normal runs reuse a persistent, CAC-signed-in Chrome. Unit tests replace that connection with the
+    # mocked Playwright manager's CDP browser and skip the interactive sign-in, so nothing waits for input.
+    _session_patchers[:] = [
+        patch("automats.runner.connect_persistent_chrome",
+              side_effect=lambda manager, url: (manager.chromium.connect_over_cdp.return_value, True)),
+        patch("automats.runner.sign_in_to_mats"),
+    ]
+    for patcher in _session_patchers:
+        patcher.start()
+
+
+def tearDownModule():
+    for patcher in _session_patchers:
+        patcher.stop()
+
+
+def cdp_browser(manager):
+    return manager.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
 
 
 def png_image(color=(0, 0, 0)):
@@ -164,8 +189,8 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(run_plan(plan, Path(directory) / "figures", log=lambda message: None,
                                           status=status), 1)
         messages = [call.args[0] for call in status.call_args_list]
-        for stage in ("Initializing", "Checking the run lock", "Launching Chrome", "Minimum wait",
-                      "Preparing MATS", "Querying MATS", "Saving PNG", "Saved", "Closing Chrome"):
+        for stage in ("Initializing", "Checking the run lock", "Connecting to the AutoMATS Chrome", "Minimum wait",
+                      "Preparing MATS", "Querying MATS", "Saving PNG", "Saved", "Leaving Chrome signed in"):
             self.assertTrue(any(stage in message for message in messages), stage)
         self.assertTrue(any(call.kwargs.get("completed") == 1 for call in status.call_args_list))
         self.assertTrue(any(call.kwargs.get("wait_seconds") == 10 for call in status.call_args_list))
@@ -180,6 +205,7 @@ class LockTests(unittest.TestCase):
                 root = Path(directory)
                 clock = FakeClock()
                 pacer = QueryPacer(plan.settings, clock.clock, clock.wait)
+                runner_module.connect_persistent_chrome.reset_mock()
                 if stage == "wait":
                     pacer.next_start = 10
                     pacer.wait = Mock(side_effect=KeyboardInterrupt)
@@ -191,7 +217,12 @@ class LockTests(unittest.TestCase):
                         getattr(client.return_value, stage).side_effect = KeyboardInterrupt
                     with self.assertRaises(KeyboardInterrupt):
                         run_plan(plan, root / "figures", log=lambda message: None)
-                    manager.return_value.__enter__.return_value.chromium.launch.return_value.close.assert_called_once()
+                    if stage == "wait":
+                        # The persisted pacing deadline is honoured before Chrome is even contacted.
+                        runner_module.connect_persistent_chrome.assert_not_called()
+                    else:
+                        cdp_browser(manager).close.assert_called_once()
+                    runner_module.connect_persistent_chrome.reset_mock()
                     self.assertFalse((root / ".cache" / "automats" / "run.lock").exists())
                     if stage == "plot":
                         self.assertEqual(pacer.next_start, 180)
@@ -2269,7 +2300,7 @@ class GenericBrowserTests(unittest.TestCase):
         self.assertEqual(client.curves[0]["truth"], "QC-METAR")
         self.assertEqual(client.curves[0]["statistic"], "RMSE")
 
-    def test_application_switches_reuse_one_page_and_minimize_only_once(self):
+    def test_application_switches_reuse_one_page_and_stay_minimized(self):
         pages = []
         self.context.on("page", lambda page: pages.append(page))
         jobs = (
@@ -2287,8 +2318,11 @@ class GenericBrowserTests(unittest.TestCase):
                 self.assertIs(client.page, pages[0])
                 self.assertIs(client.page.context, self.context)
                 self.assertEqual(len(self.context.pages), 1)
-                minimize.assert_called_once_with(pages[0])
+                # Minimized when the page is created and again after every MATS navigation.
+                self.assertTrue(minimize.call_args_list)
+                self.assertTrue(all(call.args == (pages[0],) for call in minimize.call_args_list))
                 client.plot(job)
+        self.assertEqual(minimize.call_count, 1 + self.homepage_navigations + self.navigations)
         self.assertEqual(self.homepage_navigations, 1)
         self.assertEqual(self.navigations, 4)
 
@@ -2454,31 +2488,205 @@ class ChromeWindowTests(unittest.TestCase):
             finally:
                 browser.close()
 
-    def test_run_plan_configures_fixed_user_agent_and_disabled_automation_detection(self):
+    def test_mats_runs_use_the_persistent_signed_in_chrome(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = build_plan(example())
-            with patch("automats.runner.Path.home", return_value=root), \
-                    patch("playwright.sync_api.sync_playwright") as manager, \
-                    patch("automats.browser.UpperAirBrowser") as client:
-                client.return_value.prepare.side_effect = KeyboardInterrupt
-                with self.assertRaises(KeyboardInterrupt):
-                    run_plan(plan, root / "figures", log=lambda message: None)
-                launch_call = manager.return_value.__enter__.return_value.chromium.launch.call_args
-                self.assertTrue(launch_call.kwargs.get("headless"))
-                self.assertEqual(launch_call.kwargs.get("args"), CHROMIUM_ARGS)
-                self.assertEqual(launch_call.kwargs.get("ignore_default_args"), CHROMIUM_IGNORE_DEFAULT_ARGS)
-                context_call = manager.return_value.__enter__.return_value.chromium.launch.return_value.new_context.call_args
-                self.assertEqual(context_call.kwargs.get("user_agent"), DEFAULT_USER_AGENT)
+            for show_browser in (False, True):
+                with self.subTest(show_browser=show_browser), \
+                        patch("automats.runner.Path.home", return_value=root), \
+                        patch("playwright.sync_api.sync_playwright") as manager, \
+                        patch("automats.browser.UpperAirBrowser") as client:
+                    client.return_value.prepare.side_effect = KeyboardInterrupt
+                    runner_module.sign_in_to_mats.reset_mock()
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_plan(plan, root / "figures", show_browser=show_browser, log=lambda message: None)
+                    manager.return_value.__enter__.return_value.chromium.launch.assert_not_called()
+                    self.assertEqual(runner_module.sign_in_to_mats.call_args.kwargs.get("show_browser"), show_browser)
+                    self.assertEqual(client.call_args.kwargs.get("minimize"), not show_browser)
+                    cdp_browser(manager).close.assert_called_once()
 
-            with patch("automats.runner.Path.home", return_value=root), \
-                    patch("playwright.sync_api.sync_playwright") as manager, \
-                    patch("automats.browser.UpperAirBrowser") as client:
-                client.return_value.prepare.side_effect = KeyboardInterrupt
-                with self.assertRaises(KeyboardInterrupt):
-                    run_plan(plan, root / "figures", show_browser=True, log=lambda message: None)
-                launch_call = manager.return_value.__enter__.return_value.chromium.launch.call_args
-                self.assertFalse(launch_call.kwargs.get("headless"))
+    def test_metadata_only_launches_local_chrome_and_honours_show_browser(self):
+        for show_browser in (False, True):
+            with self.subTest(show_browser=show_browser), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                plan = build_plan(example())
+                with patch("automats.runner.Path.home", return_value=root), \
+                        patch("automats.runner.ResultStore") as store, \
+                        patch("playwright.sync_api.sync_playwright") as manager, \
+                        patch("automats.browser.UpperAirBrowser"):
+                    store.return_value.completed.side_effect = lambda job, current_style=True: not current_style
+                    store.return_value.state = {"results": {}}
+                    with self.assertRaises(OSError):  # no cached PNG exists; Chrome was already launched
+                        run_plan(plan, root / "figures", metadata_only=True, show_browser=show_browser,
+                                 log=lambda message: None)
+                    chromium = manager.return_value.__enter__.return_value.chromium
+                    chromium.connect_over_cdp.assert_not_called()
+                    launch_call = chromium.launch.call_args
+                    self.assertEqual(launch_call.kwargs.get("headless"), not show_browser)
+                    self.assertEqual(launch_call.kwargs.get("args"), CHROMIUM_ARGS)
+                    self.assertEqual(launch_call.kwargs.get("ignore_default_args"), CHROMIUM_IGNORE_DEFAULT_ARGS)
+                    context_call = chromium.launch.return_value.new_context.call_args
+                    self.assertEqual(context_call.kwargs.get("user_agent"), DEFAULT_USER_AGENT)
+
+
+class FakeSignInPage:
+    """A mocked MATS tab: sign-in completes after `ready_after` link checks."""
+
+    def __init__(self, ready_after=0, status=None, closed_after=None):
+        self.checks = 0
+        self.ready_after = ready_after
+        self.status = status
+        self.closed_after = closed_after
+        self.listeners = []
+        self.context = MagicMock()
+        self.context.browser.is_connected.return_value = True
+        self.goto = Mock(side_effect=self._goto)
+        self.bring_to_front = Mock()
+
+    def on(self, event, handler):
+        self.listeners.append(handler)
+
+    def remove_listener(self, event, handler):
+        self.listeners.remove(handler)
+
+    def _goto(self, url, **kwargs):
+        if self.status is not None:
+            response = Mock(url=url, status=self.status, headers={"retry-after": "120"})
+            response.request.resource_type = "document"
+            for handler in list(self.listeners):
+                handler(response)
+
+    def is_closed(self):
+        return self.closed_after is not None and self.checks >= self.closed_after
+
+    def locator(self, selector):
+        page = self
+
+        class Links:
+            def evaluate_all(self, script):
+                page.checks += 1
+                if page.checks > page.ready_after:
+                    return [{"title": "Surface", "href": "https://gsl.noaa.gov/mats/surface"}]
+                return []
+        return Links()
+
+
+class SignInTests(unittest.TestCase):
+    def sign_in(self, page, stdin=None):
+        stdin = stdin if stdin is not None else StringIO("")
+        clock = FakeClock()
+        with patch("automats.runner.set_window_state") as window, \
+                patch("automats.runner.time.monotonic", side_effect=clock.clock), \
+                patch("automats.runner.time.sleep", side_effect=clock.wait), \
+                patch("automats.runner.sys.stdin", stdin), redirect_stderr(StringIO()):
+            self.real_sign_in(page, "https://gsl.noaa.gov/mats", log=lambda message: None)
+        return window
+
+    def setUp(self):
+        self.real_sign_in = _session_patchers[1].temp_original
+
+    def test_existing_session_is_reused_and_minimized_without_prompting(self):
+        page = FakeSignInPage()
+        window = self.sign_in(page)
+        page.bring_to_front.assert_not_called()
+        window.assert_called_with(page, "minimized")
+        self.assertEqual(page.listeners, [])
+
+    def test_stdin_at_eof_does_not_skip_waiting_for_sign_in(self):
+        page = FakeSignInPage(ready_after=30)
+        self.sign_in(page, stdin=StringIO(""))
+        self.assertGreater(page.checks, 30)
+        page.bring_to_front.assert_called_once()
+
+    def test_closed_chrome_stops_the_wait(self):
+        page = FakeSignInPage(ready_after=1000, closed_after=20)
+        with self.assertRaisesRegex(RunError, "Chrome was closed"):
+            self.sign_in(page)
+
+    def test_rate_limit_during_sign_in_is_raised_with_retry_after(self):
+        page = FakeSignInPage(ready_after=1000, status=429)
+        with self.assertRaises(Throttled) as raised:
+            self.sign_in(page)
+        self.assertEqual(raised.exception.retry_after, 120)
+        self.assertEqual(page.listeners, [])
+
+    def test_server_error_during_sign_in_is_reported(self):
+        page = FakeSignInPage(ready_after=1000, status=503)
+        with self.assertRaisesRegex(RunError, "HTTP 503"):
+            self.sign_in(page)
+
+    def test_run_plan_records_rate_limit_cooldown_from_sign_in(self):
+        plan = build_plan(example())
+        clock = FakeClock()
+        pacer = QueryPacer(plan.settings, clock.clock, clock.wait)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("automats.runner.Path.home", return_value=Path(directory)), \
+                patch("automats.runner.QueryPacer", return_value=pacer), \
+                patch("playwright.sync_api.sync_playwright"), patch("automats.browser.UpperAirBrowser"):
+            runner_module.sign_in_to_mats.side_effect = Throttled("MATS returned HTTP 429", 300)
+            try:
+                with self.assertRaises(Throttled):
+                    run_plan(plan, Path(directory) / "figures", log=lambda message: None)
+            finally:
+                runner_module.sign_in_to_mats.side_effect = None
+            self.assertGreaterEqual(pacer.remaining(), 300)
+            self.assertFalse((Path(directory) / ".cache" / "automats" / "run.lock").exists())
+
+
+class PersistentChromeTests(unittest.TestCase):
+    def setUp(self):
+        self.connect = _session_patchers[0].temp_original
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.profile = Path(directory.name)
+        profile_patch = patch("automats.runner.CHROME_PROFILE", self.profile)
+        profile_patch.start()
+        self.addCleanup(profile_patch.stop)
+
+    def test_reuses_a_chrome_started_on_an_older_port(self):
+        (self.profile / "DevToolsActivePort").write_text("9333\n/devtools/browser/x\n", encoding="utf-8")
+        manager = MagicMock()
+        listeners = {9333: (4242, os.getuid())}
+        with patch("automats.runner.chrome_listener", side_effect=lambda port: listeners.get(port)), \
+                patch("automats.runner.owns_chrome", return_value=True), \
+                patch("automats.runner.subprocess.Popen") as popen:
+            browser, reused = self.connect(manager, "https://gsl.noaa.gov/mats/")
+        self.assertTrue(reused)
+        manager.chromium.connect_over_cdp.assert_called_once_with("http://127.0.0.1:9333", timeout=5000)
+        popen.assert_not_called()
+
+    def test_open_profile_without_a_reachable_port_asks_to_quit_chrome(self):
+        os.symlink(f"host-{os.getpid()}", self.profile / "SingletonLock")
+        manager = MagicMock()
+        with patch("automats.runner.chrome_listener", return_value=None), \
+                patch("automats.runner.subprocess.Popen") as popen:
+            with self.assertRaisesRegex(RunError, "quit that Chrome"):
+                self.connect(manager, "https://gsl.noaa.gov/mats/")
+        popen.assert_not_called()
+
+    def test_refuses_a_debugging_port_owned_by_another_user(self):
+        manager = MagicMock()
+        with patch("automats.runner.chrome_listener", return_value=(4242, os.getuid() + 1)):
+            with self.assertRaisesRegex(RunError, "refusing to connect"):
+                self.connect(manager, "https://gsl.noaa.gov/mats/")
+        manager.chromium.connect_over_cdp.assert_not_called()
+
+    def test_reuses_this_users_automats_chrome(self):
+        manager = MagicMock()
+        with patch("automats.runner.chrome_listener", return_value=(4242, os.getuid())), \
+                patch("automats.runner.owns_chrome", return_value=True):
+            browser, reused = self.connect(manager, "https://gsl.noaa.gov/mats/")
+        self.assertTrue(reused)
+        self.assertIs(browser, manager.chromium.connect_over_cdp.return_value)
+
+    def test_run_lock_is_shared_with_run_plan(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("automats.runner.Path.home", return_value=Path(directory)):
+            with runner_module.run_lock():
+                with self.assertRaisesRegex(RunError, "run lock exists"):
+                    run_plan(build_plan(example()), Path(directory) / "figures", log=lambda message: None)
+            self.assertFalse((Path(directory) / ".cache" / "automats" / "run.lock").exists())
 
 
 class SlideTests(unittest.TestCase):

@@ -19,6 +19,9 @@ if venv_python.is_file() and Path(sys.prefix).resolve() != venv_dir.resolve():
 sys.path.insert(0, str(ROOT / "src"))
 
 from automats.cli import main as automats_main
+from automats.runner import RunError, run_lock
+
+LOCAL_ONLY_OPTIONS = ("--plan", "--slides-only", "--slide-only", "--metadata-only")
 
 
 def compute_default_dates():
@@ -36,6 +39,12 @@ def compute_default_dates():
 
 def fetch_mats_date_range(base_url="https://gsl.noaa.gov/mats", model="rrfsv2x", show_browser=False):
     """Query MATS for the active latest date range of the model in the MATS database."""
+    # Hold the run lock so this lookup never navigates a tab that a running plot job is using.
+    with run_lock():
+        return _fetch_mats_date_range(base_url, model, show_browser)
+
+
+def _fetch_mats_date_range(base_url, model, show_browser):
     try:
         from playwright.sync_api import sync_playwright
         from automats.runner import connect_persistent_chrome, mats_page, sign_in_to_mats
@@ -50,7 +59,7 @@ def fetch_mats_date_range(base_url="https://gsl.noaa.gov/mats", model="rrfsv2x",
                 client.application = "surface"
                 client.expected = {}
                 client.page = mats_page(context)
-                sign_in_to_mats(client.page, base_url, show_browser=show_browser, log=status)
+                sign_in_to_mats(client.page, base_url, show_browser=show_browser)
                 client._open_page(f"{base_url.rstrip('/')}/surface")
                 client.page.wait_for_function(
                     '() => typeof matsParamUtils !== "undefined" && (matsParamUtils.getOptionsForParam("data-source") || []).length > 0',
@@ -102,7 +111,7 @@ def usage(error_msg=None):
         "  --slides-only, --slide-only  Build PowerPoint deck from existing PNGs\n"
         "  --update           Regenerate figures even if they already exist in output directory\n"
         "  --limit N          Generate at most N figures\n"
-        "  --show-browser     Run Chrome visibly instead of headless background\n"
+        "  --show-browser     Keep Chrome visible after CAC sign-in instead of minimizing it\n"
         "  -h, --help         Show this help message and exit",
         file=sys.stderr if error_msg else sys.stdout,
     )
@@ -138,9 +147,21 @@ def main(argv=None):
         except ValueError as e:
             usage(str(e))
             return 1
+    elif any(arg in LOCAL_ONLY_OPTIONS for arg in forward_args):
+        # Local-only modes never contact MATS: reuse the newest existing real-time results folder's tag.
+        existing = sorted((ROOT / "results").glob("rt_rrfsv2_??????????-??????????"))
+        if existing:
+            tag = existing[-1].name.removeprefix("rt_rrfsv2_")
+        else:
+            start_dt, end_dt = compute_default_dates()
+            tag = f"{start_dt.strftime('%Y%m%d%H')}-{end_dt.strftime('%Y%m%d%H')}"
     else:
         # Discover the actual date range from the MATS database to name the output tag
-        resolved = fetch_mats_date_range(show_browser="--show-browser" in forward_args)
+        try:
+            resolved = fetch_mats_date_range(show_browser="--show-browser" in forward_args)
+        except RunError as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
         if resolved is not None:
             tag = f"{resolved[0].strftime('%Y%m%d%H')}-{resolved[1].strftime('%Y%m%d%H')}"
         else:

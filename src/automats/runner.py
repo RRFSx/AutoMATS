@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict
 from difflib import get_close_matches
 from hashlib import sha256
@@ -9,11 +10,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import subprocess
 import sys
-import threading
 import time
 
 from automats.config import Plan, PlotJob, Settings, STATISTICS, copy_used_recipes
@@ -29,23 +30,85 @@ DEFAULT_USER_AGENT = (
 CHROMIUM_ARGS = ["--disable-blink-features=AutomationControlled"]
 CHROMIUM_IGNORE_DEFAULT_ARGS = ["--enable-automation"]
 # A dedicated Chrome process is left running between runs so the CAC sign-in can be reused.
-CHROME_DEBUG_PORT = 9333
+# Each OS user gets their own port so one user's run never reuses another user's signed-in Chrome.
+CHROME_DEBUG_PORT = 9333 + (os.getuid() % 1000 if hasattr(os, "getuid") else 0)
+CHROME_PROFILE = Path.home() / ".cache" / "automats" / "chrome-profile"
 CHROME_PATHS = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
 
 
-def connect_persistent_chrome(manager, start_url: str):
-    """Connect to the running AutoMATS Chrome, starting it if needed. Returns (browser, reused)."""
-    endpoint = f"http://127.0.0.1:{CHROME_DEBUG_PORT}"
+def chrome_listener(port: int) -> tuple[int, int] | None:
+    """Return (pid, uid) of the process listening on the local port, or None if nothing listens."""
+    lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if Path("/usr/sbin/lsof").exists() else None)
+    if lsof is None:
+        raise RunError("Cannot verify who owns the AutoMATS Chrome debugging port: lsof was not found")
+    result = subprocess.run([lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpu"],
+                            capture_output=True, text=True, check=False)
+    pid = uid = None
+    for line in result.stdout.splitlines():
+        if line.startswith("p") and pid is None:
+            pid = int(line[1:])
+        elif line.startswith("u") and uid is None:
+            uid = int(line[1:])
+    return (pid, uid) if pid is not None else None
+
+
+def owns_chrome(pid: int, uid: int | None, profile: Path) -> bool:
+    """True if the process belongs to this OS user and runs the AutoMATS Chrome profile."""
+    if hasattr(os, "getuid") and uid != os.getuid():
+        return False
+    result = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                            capture_output=True, text=True, check=False)
+    return f"--user-data-dir={profile}" in result.stdout
+
+
+def recorded_debug_port(profile: Path) -> int | None:
+    """The debugging port Chrome recorded in the profile (it may be stale if Chrome has quit)."""
     try:
-        return manager.chromium.connect_over_cdp(endpoint, timeout=5000), True
-    except Exception:
-        pass
+        return int((profile / "DevToolsActivePort").read_text(encoding="utf-8").splitlines()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def profile_in_use(profile: Path) -> bool:
+    """True if a live Chrome process holds the profile's singleton lock."""
+    try:
+        target = os.readlink(profile / "SingletonLock")
+        pid = int(target.rsplit("-", 1)[-1])
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def connect_persistent_chrome(manager, start_url: str):
+    """Connect to this user's running AutoMATS Chrome, starting it if needed. Returns (browser, reused)."""
+    profile = CHROME_PROFILE
+    # Chrome records its actual debugging port in the profile, so a Chrome started with an older port is still found.
+    recorded = recorded_debug_port(profile)
+    for port in dict.fromkeys(port for port in (recorded, CHROME_DEBUG_PORT) if port):
+        listener = chrome_listener(port)
+        if listener is None:
+            continue
+        if not owns_chrome(*listener, profile):
+            if port == CHROME_DEBUG_PORT:
+                raise RunError(f"Port {port} is in use by a process that is not this user's AutoMATS Chrome "
+                               f"(PID {listener[0]}); refusing to connect to it")
+            continue  # stale recorded port now used by something else
+        endpoint = f"http://127.0.0.1:{port}"
+        try:
+            return manager.chromium.connect_over_cdp(endpoint, timeout=5000), True
+        except Exception as error:
+            raise RunError(f"Could not connect to the running AutoMATS Chrome at {endpoint}: {error}") from error
+    if profile_in_use(profile):
+        raise RunError("An AutoMATS Chrome window is already open but AutoMATS cannot connect to it; "
+                       "quit that Chrome (Cmd+Q) and run again")
+    endpoint = f"http://127.0.0.1:{CHROME_DEBUG_PORT}"
     chrome = (next((path for path in CHROME_PATHS if Path(path).exists()), None)
               or shutil.which("google-chrome") or shutil.which("google-chrome-stable"))
     if chrome is None:
         raise RunError("Google Chrome was not found")
-    profile = Path.home() / ".cache" / "automats" / "chrome-profile"
     profile.mkdir(parents=True, exist_ok=True)
+    profile.chmod(0o700)
     subprocess.Popen(
         [chrome, f"--remote-debugging-port={CHROME_DEBUG_PORT}", f"--user-data-dir={profile}",
          "--no-first-run", "--no-default-browser-check", *CHROMIUM_ARGS, start_url],
@@ -80,44 +143,109 @@ def mats_page(context):
 
 
 def sign_in_to_mats(page, base_url: str, *, show_browser: bool = False, log=print, report=None) -> None:
-    """Open the MATS homepage; if not signed in, show Chrome and wait for the CAC sign-in."""
-    from automats.browser import discover_applications
+    """Open the MATS homepage; if not signed in, show Chrome and wait for the CAC sign-in.
+
+    Raises Throttled on HTTP 429, RunError on server or navigation errors, and RunError if Chrome
+    is closed while waiting, so callers can record the cooldown and release the run lock.
+    """
+    from automats.browser import Throttled, discover_applications, retry_after_seconds
+
+    failure = {}
+    base = base_url.rstrip("/")
+
+    def on_response(response) -> None:
+        if not response.url.startswith(base):
+            return
+        if response.status == 429:
+            failure.setdefault("error", Throttled("MATS returned HTTP 429 during sign-in", retry_after_seconds(
+                response.headers.get("retry-after", "0"))))
+        elif response.status in {502, 503, 504} and response.request.resource_type == "document":
+            failure.setdefault("error", RunError(f"MATS returned HTTP {response.status} during sign-in"))
+
+    def check() -> None:
+        if "error" in failure:
+            raise failure["error"]
+        browser = page.context.browser
+        if page.is_closed() or (browser is not None and not browser.is_connected()):
+            raise RunError("Chrome was closed before the MATS sign-in finished")
 
     def signed_in() -> bool:
+        check()
         try:
             links = page.locator("a[href]").evaluate_all(
                 "links => links.map(link => ({title:link.textContent.trim(), href:link.href}))")
             return bool(discover_applications(links, base_url))
         except Exception:
+            check()
             return False
 
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+
+    page.on("response", on_response)
     try:
-        page.goto(base_url.rstrip("/") + "/", wait_until="domcontentloaded", timeout=90000)
-    except Exception:
-        pass
-    deadline = time.monotonic() + 15
-    while not signed_in() and time.monotonic() < deadline:
-        time.sleep(1)
-    if signed_in():
-        log("Reusing existing MATS sign-in")
-    else:
-        if report is not None:
-            report("Waiting for CAC sign-in to MATS")
         try:
-            set_window_state(page, "normal")
-            page.bring_to_front()
+            page.goto(base + "/", wait_until="domcontentloaded", timeout=90000)
+        except BrowserTimeout:
+            pass  # a CAC prompt can hold the page; keep polling below
+        except Exception as error:
+            check()
+            raise RunError(f"Could not open MATS at {base}/: {str(error).splitlines()[0]}") from error
+        deadline = time.monotonic() + 15
+        while not signed_in() and time.monotonic() < deadline:
+            time.sleep(1)
+        if signed_in():
+            log("Reusing existing MATS sign-in")
+        else:
+            if report is not None:
+                report("Waiting for CAC sign-in to MATS")
+            try:
+                set_window_state(page, "normal")
+                page.bring_to_front()
+            except Exception:
+                pass
+            watch_stdin = sys.stdin is not None and sys.stdin.isatty()
+            print("\nSign in to MATS with your CAC in the Chrome window; continuing automatically once the "
+                  "MATS homepage loads" + (" (or press Enter here to continue)." if watch_stdin else "."),
+                  file=sys.stderr, flush=True)
+            while not signed_in():
+                if not watch_stdin:
+                    time.sleep(2)
+                    continue
+                # Wait for Enter without leaving a background reader behind; EOF only stops watching stdin.
+                ready, _, _ = select.select([sys.stdin], [], [], 2)
+                if ready:
+                    if sys.stdin.readline() == "":
+                        watch_stdin = False
+                    else:
+                        check()
+                        break
+    finally:
+        try:
+            page.remove_listener("response", on_response)
         except Exception:
             pass
-        print("\nSign in to MATS with your CAC in the Chrome window; continuing automatically once the "
-              "MATS homepage loads (or press Enter here to continue).", file=sys.stderr, flush=True)
-        entered = threading.Event()
-        threading.Thread(target=lambda: (sys.stdin.readline(), entered.set()), daemon=True).start()
-        while not entered.is_set() and not signed_in():
-            time.sleep(2)
     try:
         set_window_state(page, "normal" if show_browser else "minimized")
     except Exception:
         pass
+
+
+@contextmanager
+def run_lock():
+    """Hold the AutoMATS run lock (shared with run_plan) so only one process drives MATS at a time."""
+    cache = Path.home() / ".cache" / "automats"
+    cache.mkdir(parents=True, exist_ok=True)
+    lock = cache / "run.lock"
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise lock_error(lock) from error
+    try:
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(str(os.getpid()))
+        yield lock
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def is_png(image: bytes) -> bool:
@@ -442,8 +570,9 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
         report("Starting browser automation", completed=0, total=len(jobs))
         with sync_playwright() as manager:
             local_only = metadata_only
-            # Chrome starts visible so the user can sign in with a CAC; it is minimized after sign-in.
-            run_headless = local_only
+            # MATS runs use a visible Chrome for the CAC sign-in, minimized afterwards (the headless
+            # option is ignored for them); metadata-only runs never contact MATS and stay headless.
+            run_headless = local_only and not show_browser
             if local_only:
                 report("Launching Chrome")
                 browser = manager.chromium.launch(
@@ -453,6 +582,10 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                     ignore_default_args=CHROMIUM_IGNORE_DEFAULT_ARGS,
                 )
             else:
+                remaining = pacer.remaining()
+                if remaining > 0:
+                    report(pacer.wait_reason, wait_seconds=remaining)
+                pacer.wait_ready()
                 report("Connecting to the AutoMATS Chrome session")
                 browser, reused = connect_persistent_chrome(manager, plan.settings.base_url.rstrip("/") + "/")
                 log("Reusing the running AutoMATS Chrome session" if reused else "Started a new AutoMATS Chrome session")
@@ -471,8 +604,12 @@ def run_plan(plan: Plan, output: Path, limit: int | None = None, headless: bool 
                     report("Checking for an existing MATS sign-in")
                     client.page = mats_page(context)
                     client.page.on("response", client._response)
-                    sign_in_to_mats(client.page, plan.settings.base_url, show_browser=show_browser,
-                                    log=log, report=report)
+                    try:
+                        sign_in_to_mats(client.page, plan.settings.base_url, show_browser=show_browser,
+                                        log=log, report=report)
+                    except Throttled as error:
+                        pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
+                        raise
                     try:
                         browser_info = client.page.evaluate("""
                             () => ({

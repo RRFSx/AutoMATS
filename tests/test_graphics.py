@@ -12,6 +12,21 @@ from automats.graphics import (
 )
 
 
+_remote_dirs_patcher = None
+
+
+def setUpModule():
+    # Missing graphics trigger a remote COMROOT check over the HPC session; unit tests never contact an HPC.
+    global _remote_dirs_patcher
+    from unittest.mock import patch
+    _remote_dirs_patcher = patch("automats.graphics.remote_existing_dirs", return_value=None)
+    _remote_dirs_patcher.start()
+
+
+def tearDownModule():
+    _remote_dirs_patcher.stop()
+
+
 class GraphicsTests(unittest.TestCase):
     def test_experiment_comroot_parsing(self):
         exp1 = Experiment(
@@ -1520,3 +1535,63 @@ class BaselineC6Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MissingGraphicsWarningTests(unittest.TestCase):
+    def tasks(self, root):
+        good, gone = "/gpfs/ok/com", "/gpfs/moved/com"
+        (root / "have.png").write_bytes(b"png")
+        return [
+            {"username": "u", "cluster": "gaeac6", "experiment": "moved", "comroot": gone,
+             "remote_path": gone + "/rrfs.20240507/23/a.png", "local_path": root / "a.png"},
+            {"username": "u", "cluster": "gaeac6", "experiment": "moved", "comroot": gone,
+             "remote_path": gone + "/rrfs.20240507/23/b.png", "local_path": root / "b.png"},
+            {"username": "u", "cluster": "gaeac6", "experiment": "ok", "comroot": good,
+             "remote_path": good + "/have.png", "local_path": root / "have.png"},
+            {"username": "u", "cluster": "gaeac6", "experiment": "ok", "comroot": good,
+             "remote_path": good + "/rrfs.20240507/23/c.png", "local_path": root / "c.png"},
+        ]
+
+    def test_names_a_comroot_that_does_not_exist_on_the_hpc(self):
+        from unittest.mock import patch
+        from automats.graphics import missing_graphics_warnings
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("automats.graphics.remote_existing_dirs", return_value={"/gpfs/ok/com"}) as check:
+            text = "\n".join(missing_graphics_warnings(self.tasks(Path(directory))))
+        check.assert_called_once_with("gaeac6", "u", ["/gpfs/moved/com", "/gpfs/ok/com"])
+        self.assertIn("3 of 4 pygraf graphics file(s) could not be downloaded", text)
+        self.assertIn("moved: 2 of 2 not downloaded; its COMROOT does not exist on gaeac6", text)
+        self.assertIn("ok: 1 of 2 not downloaded from gaeac6", text)
+        self.assertNotIn("did not confirm", text)
+        self.assertNotIn("not found on the HPC", text)
+        self.assertIn("/gpfs/ok/com/rrfs.20240507/23/c.png", text)
+
+    def test_unreachable_session_still_reports_missing_files(self):
+        from automats.graphics import missing_graphics_warnings
+        with tempfile.TemporaryDirectory() as directory:
+            text = "\n".join(missing_graphics_warnings(self.tasks(Path(directory))))  # module stub: no answer
+        self.assertIn("moved: 2 of 2 not downloaded from gaeac6", text)
+        self.assertNotIn("does not exist", text)
+        self.assertIn("did not confirm whether these files exist", text)
+
+    def test_nothing_to_report_when_all_graphics_arrived(self):
+        from unittest.mock import patch
+        from automats.graphics import missing_graphics_warnings
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("automats.graphics.remote_existing_dirs") as check:
+            tasks = [t for t in self.tasks(Path(directory)) if t["local_path"].name == "have.png"]
+            self.assertEqual(missing_graphics_warnings(tasks), [])
+        check.assert_not_called()
+
+    def test_remote_check_quotes_paths_and_reads_only_listed_dirs(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        remote_existing_dirs = _remote_dirs_patcher.temp_original  # the real function, not the module stub
+        result = SimpleNamespace(returncode=0, stdout="/a b\nnoise\n")
+        with patch("automats.graphics.subprocess.run", return_value=result) as run:
+            self.assertEqual(remote_existing_dirs("GAEAC6", "u", ["/a b", "/c"]), {"/a b"})
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[2:5], ["gaeac6", "-u", "u"])
+        self.assertIn("[ -d '/a b' ]", cmd[-1])
+        with patch("automats.graphics.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="")):
+            self.assertIsNone(remote_existing_dirs("gaeac6", "u", ["/c"]))

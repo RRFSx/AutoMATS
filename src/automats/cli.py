@@ -114,8 +114,11 @@ def main(argv=None, *, pre_slides_warnings: Iterable[str] | None = None) -> int:
                         help="Regenerate all figures even if they already exist in the output directory")
     parser.add_argument("--limit", type=int, help="Generate at most this many figures")
     browser_mode = parser.add_mutually_exclusive_group()
-    browser_mode.add_argument("--headless", action="store_true", help="Run Chrome in headless background mode (default)")
-    browser_mode.add_argument("--show-browser", action="store_true", help="Keep Chrome visible instead of running in the background")
+    browser_mode.add_argument("--headless", action="store_true",
+                              help="Deprecated and ignored: MATS runs need a visible Chrome for CAC sign-in, "
+                                   "which is minimized afterwards (--metadata-only is always headless)")
+    browser_mode.add_argument("--show-browser", action="store_true",
+                              help="Keep Chrome visible after CAC sign-in instead of minimizing it")
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")

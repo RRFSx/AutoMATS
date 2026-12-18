@@ -9,8 +9,12 @@ _(Only tested on MacOS)_
 ## Run
 
 Python 3.10+ and installed Google Chrome are required.
-Chrome runs in the background by default (no visible window).
-Use `--show-browser` to keep it visible for debugging
+MATS requires a CAC sign-in. On the first run AutoMATS opens its own Chrome window
+(a separate profile in `~/.cache/automats/chrome-profile`); sign in with your CAC and the
+window is minimized for the rest of the run. That Chrome is left running and signed in,
+so later runs reuse it and only ask you to sign in again when the session has expired.
+Quit that Chrome window (Cmd+Q) to end the session.
+Use `--show-browser` to keep the window visible after sign-in for debugging.
 
 ### One-Time Setup
 

@@ -19,6 +19,11 @@ if venv_python.is_file() and Path(sys.prefix).resolve() != venv_dir.resolve():
 sys.path.insert(0, str(ROOT / "src"))
 
 from automats.cli import main as automats_main
+from automats.config import ConfigError, recipe_settings
+from automats.runner import RunError, fetch_date_range
+
+LOCAL_ONLY_OPTIONS = ("--plan", "--slides-only", "--slide-only", "--metadata-only")
+RT_TAG = re.compile(r"\d{10}-\d{10}")
 
 
 def compute_default_dates():
@@ -34,49 +39,50 @@ def compute_default_dates():
     return start, end
 
 
-def fetch_mats_date_range(base_url="https://gsl.noaa.gov/mats", model="rrfsv2x"):
-    """Query MATS for the active latest date range of the model in the MATS database."""
-    try:
-        from playwright.sync_api import sync_playwright
-        from automats.runner import CHROMIUM_ARGS, CHROMIUM_IGNORE_DEFAULT_ARGS, DEFAULT_USER_AGENT
-        from automats.browser import UpperAirBrowser
+def _iso_hour(value):
+    if isinstance(value, datetime):
+        value = value.replace(tzinfo=value.tzinfo or timezone.utc).astimezone(timezone.utc)
+        return value.strftime("%Y-%m-%dT%H:00:00Z")
+    return str(value) if value else None
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                channel="chrome",
-                headless=True,
-                args=CHROMIUM_ARGS,
-                ignore_default_args=CHROMIUM_IGNORE_DEFAULT_ARGS,
-            )
-            try:
-                context = browser.new_context(
-                    viewport={"width": 1600, "height": 1400},
-                    user_agent=DEFAULT_USER_AGENT,
-                )
-                client = UpperAirBrowser(context, base_url)
-                client.application = "surface"
-                client.expected = {}
-                client.page = context.new_page()
-                client._open_page(f"{base_url.rstrip('/')}/surface")
-                client.page.wait_for_function(
-                    '() => typeof matsParamUtils !== "undefined" && (matsParamUtils.getOptionsForParam("data-source") || []).length > 0',
-                    timeout=15000,
-                )
-                client.page.select_option("#plotTypes-selector", value="TimeSeries")
-                client.page.wait_for_function('value => Session.get("plotType") === value', arg="TimeSeries", polling=250)
-                client._settle_controls()
-                client._set("data-source", model)
-                dates_str = client.page.evaluate('() => matsParamUtils.getValueForParamName("dates")')
-                if dates_str and " - " in dates_str:
-                    s_str, e_str = dates_str.split(" - ")
-                    s_dt = datetime.strptime(s_str.strip(), "%m/%d/%Y %H:%M").replace(tzinfo=timezone.utc)
-                    e_dt = datetime.strptime(e_str.strip(), "%m/%d/%Y %H:%M").replace(tzinfo=timezone.utc)
-                    return s_dt, e_dt
-            finally:
-                browser.close()
-    except Exception:
-        pass
-    return None
+
+def saved_run_dates(recipe_copy):
+    """The explicit (start, end) a previous run's copied recipe used, or (None, None) for MATS's default window."""
+    try:
+        with open(recipe_copy, "r", encoding="utf-8") as f:
+            common = (yaml.safe_load(f) or {}).get("common") or {}
+    except (OSError, yaml.YAMLError, AttributeError):
+        return None, None
+    start, end = _iso_hour(common.get("start")), _iso_hour(common.get("end"))
+    return (start, end) if start and end else (None, None)
+
+
+def output_dir_arg(args):
+    """The --output-dir value among forwarded automats options (either form), or None.
+
+    When it is repeated, the last one wins, as in the automats CLI that receives these options.
+    """
+    found = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--output-dir" and index + 1 < len(args):
+            found = Path(args[index + 1])
+            index += 1  # skip the value
+        elif arg.startswith("--output-dir="):
+            found = Path(arg.split("=", 1)[1])
+        index += 1
+    return found
+
+
+def saved_run_recipe(folder):
+    """The real-time recipe a previous run copied into `folder`, preferring the one named by the folder's tag."""
+    named = folder / f"{folder.name}.yaml"
+    if RT_TAG.fullmatch(folder.name.removeprefix("rt_rrfsv2_")) and named.is_file():
+        return named
+    copies = sorted(path for path in folder.glob("rt_rrfsv2_*.yaml")
+                    if RT_TAG.fullmatch(path.stem.removeprefix("rt_rrfsv2_")))
+    return copies[-1] if copies else None
 
 
 def parse_dates(date_str):
@@ -108,7 +114,7 @@ def usage(error_msg=None):
         "  --slides-only, --slide-only  Build PowerPoint deck from existing PNGs\n"
         "  --update           Regenerate figures even if they already exist in output directory\n"
         "  --limit N          Generate at most N figures\n"
-        "  --show-browser     Run Chrome visibly instead of headless background\n"
+        "  --show-browser     Keep Chrome visible after CAC sign-in instead of minimizing it\n"
         "  -h, --help         Show this help message and exit",
         file=sys.stderr if error_msg else sys.stdout,
     )
@@ -132,6 +138,13 @@ def main(argv=None):
             forward_args.append(arg)
         i += 1
 
+    baseline_recipe = ROOT / "recipes" / "baseline.yaml"
+    if not baseline_recipe.is_file():
+        print(f"Error: Baseline recipe not found at {baseline_recipe}", file=sys.stderr)
+        return 1
+    with open(baseline_recipe, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
     start_iso = None
     end_iso = None
 
@@ -144,22 +157,37 @@ def main(argv=None):
         except ValueError as e:
             usage(str(e))
             return 1
+    elif any(arg in LOCAL_ONLY_OPTIONS for arg in forward_args):
+        # Local-only modes never contact MATS: reuse the selected folder's tag and its own date settings
+        # (explicit or MATS default). Dates are part of each figure's fingerprint, so cached figures only
+        # match when they are unchanged. The folder is --output-dir if given, else the newest default one.
+        folder = output_dir_arg(forward_args)
+        if folder is None:
+            existing = sorted((ROOT / "results").glob("rt_rrfsv2_??????????-??????????"))
+            folder = existing[-1] if existing else None
+        recipe_copy = saved_run_recipe(folder) if folder is not None else None
+        if recipe_copy is not None:
+            tag = recipe_copy.stem.removeprefix("rt_rrfsv2_")
+            start_iso, end_iso = saved_run_dates(recipe_copy)
+        elif folder is not None and RT_TAG.fullmatch(folder.name.removeprefix("rt_rrfsv2_")):
+            tag = folder.name.removeprefix("rt_rrfsv2_")
+        else:
+            start_dt, end_dt = compute_default_dates()
+            tag = f"{start_dt.strftime('%Y%m%d%H')}-{end_dt.strftime('%Y%m%d%H')}"
     else:
-        # Discover the actual date range from the MATS database to name the output tag
-        resolved = fetch_mats_date_range()
+        # Discover the actual date range from the MATS database to name the output tag,
+        # using the baseline recipe's MATS site and pacing settings.
+        try:
+            settings = recipe_settings(data)
+            resolved = fetch_date_range(settings, "rrfsv2x", show_browser="--show-browser" in forward_args)
+        except (ConfigError, RunError) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
         if resolved is not None:
             tag = f"{resolved[0].strftime('%Y%m%d%H')}-{resolved[1].strftime('%Y%m%d%H')}"
         else:
             start_dt, end_dt = compute_default_dates()
             tag = f"{start_dt.strftime('%Y%m%d%H')}-{end_dt.strftime('%Y%m%d%H')}"
-
-    baseline_recipe = ROOT / "recipes" / "baseline.yaml"
-    if not baseline_recipe.is_file():
-        print(f"Error: Baseline recipe not found at {baseline_recipe}", file=sys.stderr)
-        return 1
-
-    with open(baseline_recipe, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
 
     # Overwrite experiments for real-time comparison
     data["experiments"] = [

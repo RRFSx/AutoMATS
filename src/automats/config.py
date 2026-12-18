@@ -401,6 +401,11 @@ def _settings(raw: Any) -> Settings:
     return Settings(waiting_seconds, cooldown, attempts, base_url, control_waiting_seconds)
 
 
+def recipe_settings(raw: Any) -> Settings:
+    """The validated automation settings of a recipe mapping, without building its plot jobs."""
+    return _settings(_mapping(raw, "recipe").get("automation", {}))
+
+
 def load_plan(path: Path) -> Plan:
     if yaml is None:
         raise ConfigError("PyYAML is required to read YAML recipes; activate the virtual environment or install PyYAML")

@@ -1559,17 +1559,20 @@ class MissingGraphicsWarningTests(unittest.TestCase):
                 patch("automats.graphics.remote_existing_dirs", return_value={"/gpfs/ok/com"}) as check:
             text = "\n".join(missing_graphics_warnings(self.tasks(Path(directory))))
         check.assert_called_once_with("gaeac6", "u", ["/gpfs/moved/com", "/gpfs/ok/com"])
-        self.assertIn("3 of 4 pygraf graphics", text)
-        self.assertIn("moved: 2 of 2 missing; its COMROOT does not exist on gaeac6", text)
-        self.assertIn("ok: 1 of 2 missing on gaeac6", text)
+        self.assertIn("3 of 4 pygraf graphics file(s) could not be downloaded", text)
+        self.assertIn("moved: 2 of 2 not downloaded; its COMROOT does not exist on gaeac6", text)
+        self.assertIn("ok: 1 of 2 not downloaded from gaeac6", text)
+        self.assertNotIn("did not confirm", text)
+        self.assertNotIn("not found on the HPC", text)
         self.assertIn("/gpfs/ok/com/rrfs.20240507/23/c.png", text)
 
     def test_unreachable_session_still_reports_missing_files(self):
         from automats.graphics import missing_graphics_warnings
         with tempfile.TemporaryDirectory() as directory:
             text = "\n".join(missing_graphics_warnings(self.tasks(Path(directory))))  # module stub: no answer
-        self.assertIn("moved: 2 of 2 missing on gaeac6", text)
+        self.assertIn("moved: 2 of 2 not downloaded from gaeac6", text)
         self.assertNotIn("does not exist", text)
+        self.assertIn("did not confirm whether these files exist", text)
 
     def test_nothing_to_report_when_all_graphics_arrived(self):
         from unittest.mock import patch

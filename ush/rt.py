@@ -38,6 +38,24 @@ def compute_default_dates():
     return start, end
 
 
+def _iso_hour(value):
+    if isinstance(value, datetime):
+        value = value.replace(tzinfo=value.tzinfo or timezone.utc).astimezone(timezone.utc)
+        return value.strftime("%Y-%m-%dT%H:00:00Z")
+    return str(value) if value else None
+
+
+def saved_run_dates(recipe_copy):
+    """The explicit (start, end) a previous run's copied recipe used, or (None, None) for MATS's default window."""
+    try:
+        with open(recipe_copy, "r", encoding="utf-8") as f:
+            common = (yaml.safe_load(f) or {}).get("common") or {}
+    except (OSError, yaml.YAMLError, AttributeError):
+        return None, None
+    start, end = _iso_hour(common.get("start")), _iso_hour(common.get("end"))
+    return (start, end) if start and end else (None, None)
+
+
 def parse_dates(date_str):
     match = re.match(r"^(\d{10})-(\d{10})$", date_str)
     if not match:
@@ -115,6 +133,9 @@ def main(argv=None):
         existing = sorted((ROOT / "results").glob("rt_rrfsv2_??????????-??????????"))
         if existing:
             tag = existing[-1].name.removeprefix("rt_rrfsv2_")
+            # Keep that run's own date settings (explicit or MATS default): they are part of each
+            # figure's fingerprint, so cached figures only match when the dates are unchanged.
+            start_iso, end_iso = saved_run_dates(existing[-1] / f"rt_rrfsv2_{tag}.yaml")
         else:
             start_dt, end_dt = compute_default_dates()
             tag = f"{start_dt.strftime('%Y%m%d%H')}-{end_dt.strftime('%Y%m%d%H')}"

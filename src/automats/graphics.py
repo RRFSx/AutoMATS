@@ -1073,18 +1073,22 @@ def missing_graphics_warnings(transfer_tasks: List[Dict[str, Any]]) -> List[str]
 
     total_missing = sum(len(g["missing"]) for g in missing_groups.values())
     total = sum(g["total"] for g in groups.values())
-    lines = ["=" * 70, f"[!] Warning: {total_missing} of {total} pygraf graphics file(s) were not found on the HPC."]
+    # A missing local file may also be an SSH or transfer failure: only call data absent once confirmed.
+    lines = ["=" * 70, f"[!] Warning: {total_missing} of {total} pygraf graphics file(s) could not be downloaded."]
     for (cluster, _, experiment, comroot), group in missing_groups.items():
-        count = f"{len(group['missing'])} of {group['total']} missing"
+        count = f"{len(group['missing'])} of {group['total']} not downloaded"
         state = existing.get(f"{cluster}:{comroot}")
         if state is False:
             lines.append(f"[!]   {experiment}: {count}; its COMROOT does not exist on {cluster}:")
             lines.append(f"        {comroot}")
         else:
-            lines.append(f"[!]   {experiment}: {count} on {cluster}, for example:")
+            lines.append(f"[!]   {experiment}: {count} from {cluster}, for example:")
             lines.append(f"        {group['missing'][0]}")
-    lines.append("[!] Check COMROOT in the recipe and the cycles/forecast hours in the pygraf recipe;")
-    lines.append("    missing panels are shown as placeholders in the slides.")
+    if any(state is None for state in existing.values()) or any(not key[3] for key in missing_groups):
+        lines.append("[!] The HPC session did not confirm whether these files exist; check it with "
+                     "ush/ssh_helper.py <cluster>.")
+    lines.append("[!] Check COMROOT in the recipe, the cycles/forecast hours in the pygraf recipe, and the HPC")
+    lines.append("    session; missing panels are shown as placeholders in the slides.")
     lines.append("=" * 70)
     return lines
 

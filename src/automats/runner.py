@@ -82,7 +82,7 @@ def profile_in_use(profile: Path) -> bool:
         return False
 
 
-def connect_persistent_chrome(manager, start_url: str):
+def connect_persistent_chrome(manager):
     """Connect to this user's running AutoMATS Chrome, starting it if needed. Returns (browser, reused)."""
     profile = CHROME_PROFILE
     # Chrome records its actual debugging port in the profile, so a Chrome started with an older port is still found.
@@ -113,7 +113,9 @@ def connect_persistent_chrome(manager, start_url: str):
     profile.chmod(0o700)
     subprocess.Popen(
         [chrome, f"--remote-debugging-port={CHROME_DEBUG_PORT}", f"--user-data-dir={profile}",
-         "--no-first-run", "--no-default-browser-check", *CHROMIUM_ARGS, start_url],
+         # Open a blank tab: the first MATS request must be the monitored sign-in navigation, so an
+         # HTTP 429 on it is seen and its Retry-After recorded.
+         "--no-first-run", "--no-default-browser-check", *CHROMIUM_ARGS, "about:blank"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
@@ -273,7 +275,7 @@ def mats_session(manager, settings: Settings, pacer: QueryPacer, *, show_browser
         report(pacer.wait_reason, wait_seconds=remaining)
     pacer.wait_ready()
     report("Connecting to the AutoMATS Chrome session")
-    browser, reused = connect_persistent_chrome(manager, settings.base_url.rstrip("/") + "/")
+    browser, reused = connect_persistent_chrome(manager)
     log("Reusing the running AutoMATS Chrome session" if reused else "Started a new AutoMATS Chrome session")
     try:
         context = browser.contexts[0]
@@ -334,6 +336,10 @@ def fetch_date_range(settings: Settings, model: str, *, application: str = "surf
                 pacer.cooldown(error.retry_after, reason="MATS HTTP 429 rate-limit protection")
                 raise
             except Exception as error:
+                # A 429 on a background request is stored by the client while the page wait times out.
+                if isinstance(client.network_error, Throttled):
+                    pacer.cooldown(client.network_error.retry_after, reason="MATS HTTP 429 rate-limit protection")
+                    raise client.network_error from error
                 if client.page.is_closed():
                     raise RunError("Chrome was closed while reading the MATS date range") from error
                 log(f"Could not read the MATS date range for {model}: {str(error).splitlines()[0]}")

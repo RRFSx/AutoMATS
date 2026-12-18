@@ -30,7 +30,7 @@ def setUpModule():
     # mocked Playwright manager's CDP browser and skip the interactive sign-in, so nothing waits for input.
     _session_patchers[:] = [
         patch("automats.runner.connect_persistent_chrome",
-              side_effect=lambda manager, url: (manager.chromium.connect_over_cdp.return_value, True)),
+              side_effect=lambda manager: (manager.chromium.connect_over_cdp.return_value, True)),
         patch("automats.runner.sign_in_to_mats"),
     ]
     for patcher in _session_patchers:
@@ -2693,6 +2693,35 @@ class DateRangeTests(unittest.TestCase):
             self.assertGreater(state["next_request_at"] - time.time(), 590)
             self.assertIn("429", state["reason"])
 
+    def test_rate_limit_seen_on_a_background_request_is_persisted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("automats.runner.Path.home", return_value=root), \
+                    patch("playwright.sync_api.sync_playwright") as manager, \
+                    patch("automats.browser.UpperAirBrowser") as client:
+                cdp_browser(manager).contexts[0].new_page.return_value.is_closed.return_value = False
+
+                def time_out(*args):
+                    client.return_value.network_error = Throttled("MATS returned HTTP 429", 600)
+                    raise RuntimeError("Timeout 15000ms exceeded")
+                client.return_value.data_source_date_range.side_effect = time_out
+                with self.assertRaises(Throttled):
+                    runner_module.fetch_date_range(Settings(), "rrfsv2x", log=lambda message: None)
+            state = json.loads((root / ".cache" / "automats" / "pacing.json").read_text(encoding="utf-8"))
+            self.assertGreater(state["next_request_at"] - time.time(), 590)
+
+    def test_new_chrome_opens_blank_so_sign_in_is_the_first_mats_request(self):
+        connect = _session_patchers[0].temp_original
+        manager = MagicMock()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("automats.runner.CHROME_PROFILE", Path(directory)), \
+                patch("automats.runner.chrome_listener", return_value=None), \
+                patch("automats.runner.CHROME_PATHS", [__file__]), \
+                patch("automats.runner.subprocess.Popen") as popen:
+            connect(manager)
+        self.assertEqual(popen.call_args.args[0][-1], "about:blank")
+        self.assertFalse(any("gsl.noaa.gov" in arg for arg in popen.call_args.args[0]))
+
     def test_held_run_lock_blocks_the_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2739,7 +2768,7 @@ class PersistentChromeTests(unittest.TestCase):
         with patch("automats.runner.chrome_listener", side_effect=lambda port: listeners.get(port)), \
                 patch("automats.runner.owns_chrome", return_value=True), \
                 patch("automats.runner.subprocess.Popen") as popen:
-            browser, reused = self.connect(manager, "https://gsl.noaa.gov/mats/")
+            browser, reused = self.connect(manager)
         self.assertTrue(reused)
         manager.chromium.connect_over_cdp.assert_called_once_with("http://127.0.0.1:9333", timeout=5000)
         popen.assert_not_called()
@@ -2750,21 +2779,21 @@ class PersistentChromeTests(unittest.TestCase):
         with patch("automats.runner.chrome_listener", return_value=None), \
                 patch("automats.runner.subprocess.Popen") as popen:
             with self.assertRaisesRegex(RunError, "quit that Chrome"):
-                self.connect(manager, "https://gsl.noaa.gov/mats/")
+                self.connect(manager)
         popen.assert_not_called()
 
     def test_refuses_a_debugging_port_owned_by_another_user(self):
         manager = MagicMock()
         with patch("automats.runner.chrome_listener", return_value=(4242, os.getuid() + 1)):
             with self.assertRaisesRegex(RunError, "refusing to connect"):
-                self.connect(manager, "https://gsl.noaa.gov/mats/")
+                self.connect(manager)
         manager.chromium.connect_over_cdp.assert_not_called()
 
     def test_reuses_this_users_automats_chrome(self):
         manager = MagicMock()
         with patch("automats.runner.chrome_listener", return_value=(4242, os.getuid())), \
                 patch("automats.runner.owns_chrome", return_value=True):
-            browser, reused = self.connect(manager, "https://gsl.noaa.gov/mats/")
+            browser, reused = self.connect(manager)
         self.assertTrue(reused)
         self.assertIs(browser, manager.chromium.connect_over_cdp.return_value)
 

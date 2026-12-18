@@ -2543,6 +2543,7 @@ class FakeSignInPage:
         self.context.browser.is_connected.return_value = True
         self.goto = Mock(side_effect=self._goto)
         self.bring_to_front = Mock()
+        self.main_frame = object()
 
     def on(self, event, handler):
         self.listeners.append(handler)
@@ -2552,7 +2553,7 @@ class FakeSignInPage:
 
     def _goto(self, url, **kwargs):
         if self.status is not None:
-            response = Mock(url=url, status=self.status, headers={"retry-after": "120"})
+            response = Mock(url=url, status=self.status, headers={"retry-after": "120"}, frame=self.main_frame)
             response.request.resource_type = "document"
             for handler in list(self.listeners):
                 handler(response)
@@ -2615,6 +2616,20 @@ class SignInTests(unittest.TestCase):
         page = FakeSignInPage(ready_after=1000, status=503)
         with self.assertRaisesRegex(RunError, "HTTP 503"):
             self.sign_in(page)
+
+    def test_http_error_homepage_during_sign_in_is_reported(self):
+        for status in (404, 500):
+            with self.subTest(status=status):
+                page = FakeSignInPage(ready_after=1000, status=status)
+                with self.assertRaisesRegex(RunError, f"HTTP {status}"):
+                    self.sign_in(page)
+
+    def test_cac_auth_statuses_keep_waiting_for_sign_in(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                page = FakeSignInPage(ready_after=20, status=status)
+                self.sign_in(page)
+                self.assertGreater(page.checks, 20)
 
     def test_run_plan_records_rate_limit_cooldown_from_sign_in(self):
         plan = build_plan(example())

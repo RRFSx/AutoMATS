@@ -34,6 +34,8 @@ CHROMIUM_IGNORE_DEFAULT_ARGS = ["--enable-automation"]
 CHROME_DEBUG_PORT = 9333 + (os.getuid() % 1000 if hasattr(os, "getuid") else 0)
 CHROME_PROFILE = Path.home() / ".cache" / "automats" / "chrome-profile"
 CHROME_PATHS = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+# HTTP statuses that may appear while the CAC sign-in is still in progress.
+AUTH_PENDING_STATUSES = {401, 403, 407}
 
 
 def chrome_listener(port: int) -> tuple[int, int] | None:
@@ -159,8 +161,11 @@ def sign_in_to_mats(page, base_url: str, *, show_browser: bool = False, log=prin
         if response.status == 429:
             failure.setdefault("error", Throttled("MATS returned HTTP 429 during sign-in", retry_after_seconds(
                 response.headers.get("retry-after", "0"))))
-        elif response.status in {502, 503, 504} and response.request.resource_type == "document":
-            failure.setdefault("error", RunError(f"MATS returned HTTP {response.status} during sign-in"))
+        elif (response.status >= 400 and response.status not in AUTH_PENDING_STATUSES
+              and response.request.resource_type == "document" and response.frame == page.main_frame):
+            # 401/403/407 can be part of the CAC handshake; any other HTTP error page is not sign-in.
+            failure.setdefault("error", RunError(f"MATS returned HTTP {response.status} at {response.url} "
+                                                 "during sign-in"))
 
     def check() -> None:
         if "error" in failure:

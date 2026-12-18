@@ -58,13 +58,21 @@ def saved_run_dates(recipe_copy):
 
 
 def output_dir_arg(args):
-    """The --output-dir value among forwarded automats options (either form), or None."""
-    for index, arg in enumerate(args):
+    """The --output-dir value among forwarded automats options (either form), or None.
+
+    When it is repeated, the last one wins, as in the automats CLI that receives these options.
+    """
+    found = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
         if arg == "--output-dir" and index + 1 < len(args):
-            return Path(args[index + 1])
-        if arg.startswith("--output-dir="):
-            return Path(arg.split("=", 1)[1])
-    return None
+            found = Path(args[index + 1])
+            index += 1  # skip the value
+        elif arg.startswith("--output-dir="):
+            found = Path(arg.split("=", 1)[1])
+        index += 1
+    return found
 
 
 def saved_run_recipe(folder):
